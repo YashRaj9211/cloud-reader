@@ -1,6 +1,6 @@
 import ReactMarkdown from 'react-markdown';
 import { motion } from 'framer-motion';
-import { Bot, User as UserIcon, PlayCircle, Sliders, FileText, Download, ExternalLink } from 'lucide-react';
+import { Bot, User as UserIcon, PlayCircle, Sliders, FileText, Download, ExternalLink, CheckCircle2, Cloud } from 'lucide-react';
 import { ChatMessageResponse } from '../../types';
 import { CitationCard } from './CitationCard';
 import AnimationPlayer from '../AnimationPlayer';
@@ -287,6 +287,27 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                       <p className="text-[11px] text-stone-600 dark:text-stone-400 leading-snug">
                         Your study notes are compiled and ready. Download the PDF directly to your device or open it in your browser.
                       </p>
+                    )}
+
+                    {/* Google Drive Document Folder Location Badge */}
+                    {pdfObj?.drive_saved && (
+                      <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[10px] text-emerald-700 dark:text-emerald-300 font-medium">
+                        <Cloud size={12} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <span className="truncate">
+                          Saved in Google Drive: <strong className="font-semibold">{pdfObj.drive_folder_name || 'Document Notes'}</strong>
+                        </span>
+                        {pdfObj.drive_web_link && (
+                          <a
+                            href={pdfObj.drive_web_link}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="ml-auto inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 hover:underline shrink-0"
+                          >
+                            <span>Drive</span>
+                            <ExternalLink size={10} />
+                          </a>
+                        )}
+                      </div>
                     )}
 
                     <div className="flex gap-2">

@@ -18,11 +18,18 @@ import {
   AlertCircle,
   MoreVertical,
   DatabaseZap,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  BookOpen,
+  Loader2,
 } from "lucide-react";
 import { useAppStore } from "../store";
 import { FolderTree } from "./folders/FolderTree";
 import { IndexingProgressBar } from "./common/IndexingProgressBar";
 import { Button } from "./ui/Button";
+import { BookLoader, BookAsciiIcon } from "./ui/BookLoader";
 
 export interface DocumentSidebarProps {
   onClose?: () => void;
@@ -49,6 +56,9 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
     unindexBook,
     pollIndexingStatus,
     globalNotes,
+    driveNotes,
+    loadingDriveNotes,
+    loadDriveNotes,
     changePage,
   } = useAppStore();
 
@@ -58,6 +68,14 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [openMenuBookId, setOpenMenuBookId] = useState<string | null>(null);
+  const [expandedNoteFolders, setExpandedNoteFolders] = useState<Record<string, boolean>>({});
+
+  const toggleNoteFolder = (folderId: string) => {
+    setExpandedNoteFolders((prev) => ({
+      ...prev,
+      [folderId]: prev[folderId] === undefined ? false : !prev[folderId],
+    }));
+  };
 
   // Filter books by active folder and search query
   const filteredBooks = books.filter((book) => {
@@ -341,10 +359,10 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                               pollIndexingStatus(book.id);
                             }
                           }}
-                          className={`p-0.5 rounded text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 hover:bg-stone-200/60 dark:hover:bg-stone-700/60 transition-all ${
+                          className={`p-1 rounded text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 hover:bg-stone-200/60 dark:hover:bg-stone-700/60 transition-all opacity-100 ${
                             openMenuBookId === book.id
-                              ? "opacity-100 bg-stone-200/60 dark:bg-stone-700/60"
-                              : "opacity-0 group-hover:opacity-100"
+                              ? "bg-stone-200/60 dark:bg-stone-700/60 text-stone-700 dark:text-stone-200"
+                              : ""
                           }`}
                           title="More options"
                         >
@@ -432,37 +450,173 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
         </div>
       )}
 
-      {/* Tab Content 3: Global Notes */}
+      {/* Tab Content 3: Document AI Notes & Sticky Notes */}
       {activeSidebarTab === "notes" && (
-        <div className="flex-1 overflow-y-auto p-3 space-y-2 text-xs">
-          <div className="text-[10px] font-semibold text-stone-400 uppercase tracking-wider px-1">
-            Global Notes Across Books ({globalNotes.length})
-          </div>
-          {globalNotes.length === 0 ? (
-            <p className="text-stone-400 text-center py-6 text-xs">
-              No sticky notes added yet. Click Sticky Note while viewing any
-              page to annotate!
-            </p>
-          ) : (
-            globalNotes.map((note) => (
-              <div
-                key={note.id}
-                onClick={() => {
-                  selectBook(note.bookId);
-                  changePage(note.page);
-                }}
-                className="p-2.5 rounded-lg border border-stone-200 dark:border-stone-800 bg-amber-500/10 hover:border-amber-500 cursor-pointer transition-colors"
+        <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
+          {/* Section 1: AI Generated Notes by Document */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[10px] font-semibold text-stone-400 uppercase tracking-wider">
+                Document Notes (AI)
+              </span>
+              <button
+                onClick={() => loadDriveNotes()}
+                disabled={loadingDriveNotes}
+                title="Refresh notes from Google Drive"
+                className="p-1 rounded text-stone-400 hover:text-[#fa5d19] hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
               >
-                <div className="flex items-center justify-between text-[10px] font-medium text-amber-600 dark:text-amber-400 mb-1">
-                  <span className="truncate">{note.bookTitle}</span>
-                  <span>Page {note.page}</span>
-                </div>
-                <p className="text-stone-700 dark:text-stone-200 line-clamp-2">
-                  {note.text}
+                <RefreshCw size={12} className={loadingDriveNotes ? "animate-spin text-[#fa5d19]" : ""} />
+              </button>
+            </div>
+
+            {loadingDriveNotes && driveNotes.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-6 text-stone-400 gap-2">
+                <BookLoader
+                  size="xs"
+                  color="brand"
+                  text="Loading notes from Drive…"
+                  showGlow
+                  progress={true}
+                />
+              </div>
+            ) : driveNotes.length === 0 ? (
+              <div className="text-center py-6 px-3 bg-stone-50 dark:bg-stone-850/50 rounded-xl border border-dashed border-stone-200 dark:border-stone-800 text-stone-400">
+                <Sparkles className="w-5 h-5 mx-auto mb-1.5 text-stone-300 dark:text-stone-600" />
+                <p className="font-medium text-stone-600 dark:text-stone-300 mb-0.5">No document notes yet</p>
+                <p className="text-[11px] text-stone-400 dark:text-stone-500">
+                  Ask the AI assistant in Chat to create revision notes for any document!
                 </p>
               </div>
-            ))
-          )}
+            ) : (
+              <div className="space-y-1.5">
+                {driveNotes.map((group) => {
+                  const isExpanded = expandedNoteFolders[group.folder_id] !== false; // default expanded
+                  return (
+                    <div
+                      key={group.folder_id}
+                      className="rounded-xl border border-stone-200/70 dark:border-stone-800 bg-stone-50/50 dark:bg-stone-850/40 overflow-hidden"
+                    >
+                      {/* Document Folder Accordion Header */}
+                      <button
+                        onClick={() => toggleNoteFolder(group.folder_id)}
+                        className="w-full px-2.5 py-2 flex items-center justify-between gap-2 hover:bg-stone-100 dark:hover:bg-stone-800/60 transition-colors text-left"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isExpanded ? (
+                            <ChevronDown size={14} className="text-stone-400 shrink-0" />
+                          ) : (
+                            <ChevronRight size={14} className="text-stone-400 shrink-0" />
+                          )}
+                          <FolderIcon size={14} className="text-[#fa5d19] shrink-0" />
+                          <span className="font-semibold text-stone-800 dark:text-stone-200 text-xs truncate">
+                            {group.document_name}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono text-stone-400 bg-stone-200/60 dark:bg-stone-800 px-1.5 py-0.5 rounded-full shrink-0">
+                          {group.notes.length}
+                        </span>
+                      </button>
+
+                      {/* Notes Inside Document Folder */}
+                      {isExpanded && (
+                        <div className="p-1.5 pt-0 space-y-1">
+                          {group.notes.length === 0 ? (
+                            <p className="text-[11px] text-stone-400 italic px-6 py-2">
+                              No notes in this folder
+                            </p>
+                          ) : (
+                            group.notes.map((note) => (
+                              <div
+                                key={note.id}
+                                className="group p-2 rounded-lg bg-white dark:bg-stone-900 border border-stone-200/60 dark:border-stone-800 hover:border-[#fa5d19]/40 hover:shadow-xs transition-all flex items-center justify-between gap-2"
+                              >
+                                <div
+                                  onClick={() => selectBook(note.id)}
+                                  className="min-w-0 flex-1 cursor-pointer"
+                                  title={`Open "${note.title}" in reader`}
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <FileText size={13} className="text-emerald-500 shrink-0" />
+                                    <span className="font-medium text-stone-800 dark:text-stone-200 truncate group-hover:text-[#fa5d19] transition-colors text-xs">
+                                      {note.title}
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-stone-400 flex items-center gap-1.5 mt-0.5 pl-4">
+                                    {note.size ? <span>{formatSize(note.size)}</span> : null}
+                                    {note.created_time && (
+                                      <>
+                                        <span>•</span>
+                                        <span>{new Date(note.created_time).toLocaleDateString()}</span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {/* Open in reader button */}
+                                  <button
+                                    onClick={() => selectBook(note.id)}
+                                    title="Open note in reader"
+                                    className="p-1 rounded text-stone-400 hover:text-[#fa5d19] hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+                                  >
+                                    <BookOpen size={13} />
+                                  </button>
+
+                                  {/* Open in Google Drive */}
+                                  {note.web_view_link && (
+                                    <a
+                                      href={note.web_view_link}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      title="Open in Google Drive"
+                                      className="p-1 rounded text-stone-400 hover:text-blue-500 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+                                    >
+                                      <ExternalLink size={13} />
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Section 2: Page Sticky Notes */}
+          <div className="space-y-2 pt-2 border-t border-stone-200/50 dark:border-stone-800/50">
+            <div className="text-[10px] font-semibold text-stone-400 uppercase tracking-wider px-1">
+              Sticky Notes ({globalNotes.length})
+            </div>
+            {globalNotes.length === 0 ? (
+              <p className="text-stone-400 text-center py-4 text-xs">
+                No sticky notes added yet. Click Sticky Note while viewing any page to annotate!
+              </p>
+            ) : (
+              globalNotes.map((note) => (
+                <div
+                  key={note.id}
+                  onClick={() => {
+                    selectBook(note.bookId);
+                    changePage(note.page);
+                  }}
+                  className="p-2.5 rounded-lg border border-stone-200 dark:border-stone-800 bg-amber-500/10 hover:border-amber-500 cursor-pointer transition-colors"
+                >
+                  <div className="flex items-center justify-between text-[10px] font-medium text-amber-600 dark:text-amber-400 mb-1">
+                    <span className="truncate">{note.bookTitle}</span>
+                    <span>Page {note.page}</span>
+                  </div>
+                  <p className="text-stone-700 dark:text-stone-200 line-clamp-2">
+                    {note.text}
+                  </p>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       )}
 

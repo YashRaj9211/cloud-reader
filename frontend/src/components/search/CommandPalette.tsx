@@ -12,6 +12,7 @@ import {
 import { useAppStore } from '../../store';
 import { Badge } from '../ui/Badge';
 import { Spinner } from '../ui/Spinner';
+import { BookLoader } from '../ui/BookLoader';
 
 export const CommandPalette: React.FC = () => {
   const {
@@ -134,9 +135,14 @@ export const CommandPalette: React.FC = () => {
             {activeTab === 'semantic' && (
               <div className="space-y-1.5">
                 {isSearching ? (
-                  <div className="py-12 flex flex-col items-center justify-center gap-3 text-stone-400">
-                    <Spinner size="md" />
-                    <p className="text-xs">Querying ChromaDB vector space...</p>
+                  <div className="py-8 flex flex-col items-center justify-center">
+                    <BookLoader
+                      size="sm"
+                      color="brand"
+                      text="Querying ChromaDB vector space…"
+                      showGlow
+                      progress={true}
+                    />
                   </div>
                 ) : !query.trim() ? (
                   <div className="py-10 text-center text-stone-400 text-xs">

@@ -5,8 +5,10 @@ import {
   ChatMessageResponse,
   ChatSessionResponse,
   DocumentProcessingResponse,
+  DocumentNotesGroup,
   FolderDetailResponse,
   FolderResponse,
+  FolderUpdatePayload,
   GlobalNoteItem,
   QueryChunkResult,
   QueryScope,
@@ -29,6 +31,7 @@ import {
   fetchChatSessions,
   fetchDirectories,
   fetchDirectoryDetails,
+  fetchDriveNotes,
   fetchGlobalNotes,
   fetchLibrary,
   getApiErrorMessage,
@@ -166,10 +169,13 @@ export interface AppState {
 
   // ── Global Notes & Semantic Search ──
   globalNotes: GlobalNoteItem[];
+  driveNotes: DocumentNotesGroup[];
+  loadingDriveNotes: boolean;
   searchResults: QueryChunkResult[];
   isSearching: boolean;
   searchQuery: string;
   loadGlobalNotes: () => Promise<void>;
+  loadDriveNotes: () => Promise<void>;
   performSemanticSearch: (query: string, scope?: QueryScope) => Promise<void>;
   clearSearchResults: () => void;
   setSearchQuery: (query: string) => void;
@@ -224,9 +230,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       const authStatus = await checkAuthSession();
       if (authStatus.authenticated && authStatus.user) {
         set({ user: authStatus.user, needsAuth: false });
-        // Auto-load library & chat sessions on successful auth
+        // Auto-load library, folders, notes & chat sessions on successful auth
         get().loadLibrary();
         get().loadFolders();
+        get().loadDriveNotes();
         get().loadChatSessions();
       } else {
         set({ needsAuth: true });
@@ -958,6 +965,9 @@ export const useAppStore = create<AppState>((set, get) => ({
               },
             };
           });
+          if (payload.generated_pdf) {
+            get().loadDriveNotes();
+          }
         } else if (payload.error) {
           throw new Error(payload.error);
         }
@@ -971,6 +981,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   // ── Global Notes & Semantic Search Defaults ──
   globalNotes: [],
+  driveNotes: [],
+  loadingDriveNotes: false,
   searchResults: [],
   isSearching: false,
   searchQuery: '',
@@ -983,6 +995,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ globalNotes: notes });
     } catch (err) {
       console.error('Failed to load global notes:', err);
+    }
+  },
+
+  loadDriveNotes: async () => {
+    set({ loadingDriveNotes: true });
+    try {
+      const notes = await fetchDriveNotes();
+      set({ driveNotes: notes });
+    } catch (err) {
+      console.error('Failed to load Drive notes:', err);
+    } finally {
+      set({ loadingDriveNotes: false });
     }
   },
 

@@ -9,6 +9,7 @@ from sqlalchemy import desc
 from app.schemas import User
 from app.controllers.books import _get_or_create_db_user
 from app.models.chat import ChatMessage, ChatSession
+from app.models.document import Document
 from app.schema.chat import (
     ChatMessageResponse,
     ChatSessionResponse,
@@ -199,6 +200,20 @@ async def send_chat_message_controller(
     user_msg_payload = ChatMessageResponse.model_validate(user_msg).model_dump(mode="json")
     session_id_val = session.id
     is_default_title = (session.title == "New Chat")
+    # Extract user access token from auth_data
+    _, token = auth_data
+
+    # Resolve document name from scope if applicable
+    document_name = None
+    if session.scope_type.value == "DOCUMENT" and session.scope_id:
+        doc_obj = db.query(Document).filter(Document.id == session.scope_id).first()
+        if doc_obj and doc_obj.filename:
+            document_name = doc_obj.filename
+    elif session.scope_type.value == "CHAPTER" and session.scope_id:
+        from app.models.chapter import Chapter
+        chapter_obj = db.query(Chapter).filter(Chapter.id == session.scope_id).first()
+        if chapter_obj and chapter_obj.document:
+            document_name = chapter_obj.document.filename
 
     # 2. Run Google ADK multi-agent turn streaming
     async def stream_generator():
@@ -208,6 +223,8 @@ async def send_chat_message_controller(
                 user_message=message_text,
                 user_id=db_user.id,
                 db=db,
+                access_token=token,
+                document_name=document_name,
             ):
                 if data["type"] == "chunk":
                     yield f"data: {json.dumps({'chunk': data['text']})}\n\n"

@@ -3,8 +3,21 @@ from typing import Optional, List
 from fastapi import HTTPException, status
 from app.schemas import Book, BookProgress, User
 from app.schema.folder import FolderCreate, FolderUpdate, FolderResponse, FolderDetailResponse
-from app.services.google_drive_service import google_drive_service
+from app.services.google_drive_service import google_drive_service, GoogleDriveAuthError
 from app.controllers.books import empty_progress
+
+
+def _handle_dir_error(e: Exception, fallback: str) -> HTTPException:
+    err_str = str(e)
+    if isinstance(e, GoogleDriveAuthError) or any(k in err_str for k in ("401", "UNAUTHENTICATED", "Invalid Credentials")):
+        return HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Google session expired. Please sign in again."
+        )
+    return HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=f"{fallback}: {err_str}"
+    )
 
 
 async def list_directories_controller(
@@ -19,15 +32,24 @@ async def list_directories_controller(
         raw_folders = await google_drive_service.list_folders(token, parent_id=parent_id)
         # Fetch all PDF files to calculate book counts per directory
         all_pdfs = await google_drive_service.list_pdf_files(token)
+        notes_folder_ids = await google_drive_service.get_notes_folder_ids(token)
 
         folder_counts = {}
         for pdf in all_pdfs:
-            for p in pdf.get("parents", []):
+            parents = pdf.get("parents", [])
+            # Skip note PDFs
+            if any(p in notes_folder_ids for p in parents):
+                continue
+            for p in parents:
                 folder_counts[p] = folder_counts.get(p, 0) + 1
 
         results: List[FolderResponse] = []
         for rf in raw_folders:
             folder_id = rf.get("id")
+            # Do not list the AI notes folders as regular user folders
+            if folder_id in notes_folder_ids:
+                continue
+
             parents = rf.get("parents", [])
             parent_folder_id = parents[0] if parents else None
             results.append(
@@ -42,10 +64,7 @@ async def list_directories_controller(
             )
         return results
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to list directories: {str(e)}",
-        )
+        raise _handle_dir_error(e, "Failed to list directories")
 
 
 async def get_directory_controller(
@@ -106,10 +125,7 @@ async def get_directory_controller(
             books=books,
         )
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to fetch directory details: {str(e)}",
-        )
+        raise _handle_dir_error(e, "Failed to fetch directory details")
 
 
 async def get_directory_books_controller(
@@ -142,10 +158,7 @@ async def get_directory_books_controller(
             )
         return books
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to fetch books in directory: {str(e)}",
-        )
+        raise _handle_dir_error(e, "Failed to fetch books in directory")
 
 
 async def create_directory_controller(
@@ -174,10 +187,7 @@ async def create_directory_controller(
             book_count=0,
         )
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create directory: {str(e)}",
-        )
+        raise _handle_dir_error(e, "Failed to create directory")
 
 
 async def update_directory_controller(
@@ -207,10 +217,7 @@ async def update_directory_controller(
             modified_time=updated.get("modifiedTime"),
         )
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update directory: {str(e)}",
-        )
+        raise _handle_dir_error(e, "Failed to update directory")
 
 
 async def delete_directory_controller(
@@ -225,10 +232,7 @@ async def delete_directory_controller(
         await google_drive_service.delete_folder(token, directory_id)
         return {"message": "Directory deleted successfully", "id": directory_id}
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete directory: {str(e)}",
-        )
+        raise _handle_dir_error(e, "Failed to delete directory")
 
 
 async def add_book_to_directory_controller(
@@ -253,10 +257,7 @@ async def add_book_to_directory_controller(
             "file": result,
         }
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to move book to directory: {str(e)}",
-        )
+        raise _handle_dir_error(e, "Failed to move book to directory")
 
 
 async def remove_book_from_directory_controller(
@@ -281,7 +282,4 @@ async def remove_book_from_directory_controller(
             "file": result,
         }
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to remove book from directory: {str(e)}",
-        )
+        raise _handle_dir_error(e, "Failed to remove book from directory")

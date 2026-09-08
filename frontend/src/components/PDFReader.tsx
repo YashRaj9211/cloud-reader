@@ -33,6 +33,7 @@ import {
   ShapeKind,
   TextBox,
 } from '../types';
+import { BookLoader } from './ui/BookLoader';
 import ThumbnailSidebar from './ThumbnailSidebar';
 import PDFPageItem, { ToolMode, AnnotationData, AnnotationHandlers } from './PDFPageItem';
 
@@ -103,8 +104,18 @@ export default function PDFReader({
   // Keyed by `${pageNum}-${zoom}`, updated as pages render
   const pageSizeCache = useRef<Map<string, { w: number; h: number }>>(new Map());
 
-  // ── View Mode: Continuous Scroll vs Single Page ───────────────────────────
-  const [isContinuous, setIsContinuous] = useState<boolean>(true);
+  // ── View Mode: Continuous Scroll vs Single Page (Default: Single Page) ───
+  const [isContinuous, setIsContinuous] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('cloudreader_is_continuous');
+      if (saved !== null) {
+        return saved === 'true';
+      }
+    } catch (e) {
+      console.error('Failed to read scroll mode preference:', e);
+    }
+    return false; // Default is single page mode
+  });
 
   // ── Tool & zoom state ─────────────────────────────────────────────────────
   const [toolMode, setToolMode] = useState<ToolMode>('view');
@@ -382,6 +393,26 @@ export default function PDFReader({
       }, behavior === 'auto' ? 250 : 700);
     }
   }, []);
+
+  // ─── Toggle Scroll Mode & Save User Preference ───────────────────────────
+  const handleToggleContinuous = useCallback(() => {
+    setIsContinuous((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('cloudreader_is_continuous', String(next));
+      } catch (e) {
+        console.error('Failed to save scroll mode preference:', e);
+      }
+      if (next) {
+        setTimeout(() => {
+          scrollToPage(currentPage, 'auto');
+        }, 60);
+      } else if (containerRef.current) {
+        containerRef.current.scrollTop = 0;
+      }
+      return next;
+    });
+  }, [currentPage, scrollToPage]);
 
   // ─── Restore last read page upon document load ────────────────────────────
   const initialScrollDoneRef = useRef(false);
@@ -847,9 +878,13 @@ export default function PDFReader({
           {/* 4. Secondary actions (Thumbnail Pages & Fullscreen) */}
           <div className="flex items-center gap-1 shrink-0">
             <button
-              onClick={() => setIsContinuous((prev) => !prev)}
-              title={isContinuous ? 'Switch to Single Page' : 'Switch to Continuous'}
-              className="p-1.5 rounded-full text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+              onClick={handleToggleContinuous}
+              title={isContinuous ? 'Switch to Single Page (Default)' : 'Switch to Continuous Scroll'}
+              className={`p-1.5 rounded-full transition-all text-xs ${
+                isContinuous
+                  ? 'bg-stone-200/80 dark:bg-stone-800 text-[#fa5d19]'
+                  : 'text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800'
+              }`}
             >
               {isContinuous ? <ScrollText size={14} /> : <FileText size={14} />}
             </button>
@@ -910,8 +945,13 @@ export default function PDFReader({
         >
           {loading && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-stone-100/80 dark:bg-stone-900/80 backdrop-blur-sm z-50">
-              <div className="animate-spin rounded-full h-10 w-10 border-2 border-[#fa5d19] border-t-transparent" />
-              <p className="text-xs font-medium text-stone-600 dark:text-stone-400 animate-pulse">Rendering pages…</p>
+              <BookLoader
+                size="sm"
+                color="brand"
+                text="Rendering pages…"
+                showGlow
+                progress={true}
+              />
             </div>
           )}
 

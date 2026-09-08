@@ -22,6 +22,7 @@ import { MarkdownReader } from "./MarkdownReader";
 import { AnimationStudioWindow } from "./animation/AnimationStudioWindow";
 import { IndexingProgressBar } from "./common/IndexingProgressBar";
 import { Button } from "./ui/Button";
+import { BookLoader, BookAsciiIcon } from "./ui/BookLoader";
 
 export const MainDashboard: React.FC = () => {
   const {
@@ -196,9 +197,11 @@ export const MainDashboard: React.FC = () => {
             {/* Sync Icon Indicator */}
             {isSaving ? (
               <span title="Syncing..." className="inline-flex items-center">
-                <RefreshCw
-                  size={13}
-                  className="animate-spin text-[#fa5d19] ml-1 shrink-0"
+                <BookAsciiIcon
+                  size={16}
+                  animated
+                  color="brand"
+                  className="ml-1 shrink-0"
                 />
               </span>
             ) : (
@@ -347,9 +350,11 @@ export const MainDashboard: React.FC = () => {
                     className="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-[#fa5d19]/10 text-[#fa5d19] border border-[#fa5d19]/30 shadow-xs"
                     title={`Indexing in progress: ${stageLabel} (${indexPercent}%). Kafka pipeline active.`}
                   >
-                    <RefreshCw
-                      size={13}
-                      className="animate-spin text-[#fa5d19] shrink-0"
+                    <BookAsciiIcon
+                      size={16}
+                      animated
+                      color="brand"
+                      className="shrink-0"
                     />
                     <span>
                       {stageLabel} {indexPercent}%
@@ -454,23 +459,19 @@ export const MainDashboard: React.FC = () => {
 
           {/* Loading Overlay when downloading document binary */}
           {loadingBookData && (
-            <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-stone-100/90 dark:bg-stone-900/90 backdrop-blur-md">
-              <div className="relative flex items-center justify-center">
-                <div className="animate-spin rounded-full h-12 w-12 border-3 border-stone-200 dark:border-stone-700 border-t-[#fa5d19]" />
-                <FileText size={18} className="absolute text-[#fa5d19]" />
-              </div>
-              <div className="flex flex-col items-center gap-1">
-                <p className="text-xs font-semibold text-stone-800 dark:text-stone-200">
-                  Opening{" "}
-                  {currentBook?.name
+            <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-stone-100/90 dark:bg-stone-900/90 backdrop-blur-md">
+              <BookLoader
+                size="sm"
+                color="brand"
+                text={`Opening ${
+                  currentBook?.name
                     ? currentBook.name.replace(/\.[^/.]+$/, "")
-                    : "Document"}
-                  …
-                </p>
-                <p className="text-[11px] font-mono text-stone-500 animate-pulse">
-                  Downloading document binary
-                </p>
-              </div>
+                    : "Document"
+                }…`}
+                subtext="Fetching document from cloud storage"
+                showGlow
+                progress={true}
+              />
             </div>
           )}
 
@@ -648,20 +649,18 @@ export const MainDashboard: React.FC = () => {
           ) : activeBookId ? (
             /* Document is selected and downloading */
             <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center">
-              <div className="relative flex items-center justify-center mb-4">
-                <div className="animate-spin rounded-full h-14 w-14 border-3 border-stone-200 dark:border-stone-800 border-t-[#fa5d19]" />
-                <FileText size={22} className="absolute text-[#fa5d19]" />
-              </div>
-              <h3 className="text-sm font-semibold text-stone-800 dark:text-stone-200 mb-1">
-                Opening{" "}
-                {currentBook?.name
-                  ? currentBook.name.replace(/\.[^/.]+$/, "")
-                  : "Document"}
-                …
-              </h3>
-              <p className="text-xs font-mono text-stone-400 animate-pulse">
-                Fetching document from cloud storage
-              </p>
+              <BookLoader
+                size="sm"
+                color="brand"
+                text={`Opening ${
+                  currentBook?.name
+                    ? currentBook.name.replace(/\.[^/.]+$/, "")
+                    : "Document"
+                }…`}
+                subtext="Fetching document from cloud storage"
+                showGlow
+                progress={true}
+              />
             </div>
           ) : (
             <div className="w-full h-full flex flex-col items-center justify-center p-6 sm:p-8 text-center max-w-md mx-auto">

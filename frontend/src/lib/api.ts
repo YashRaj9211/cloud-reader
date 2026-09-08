@@ -16,6 +16,7 @@ import {
   SendMessageResponse,
   SyncData,
   User,
+  DocumentNotesGroup,
 } from '../types';
 
 const API_BASE = import.meta.env.VITE_API_URL || '';
@@ -491,5 +492,15 @@ export async function retryNote(bookId: string, noteId: string): Promise<{ messa
 export async function clearNotes(bookId: string): Promise<{ message: string }> {
   const { data } = await apiClient.delete(`/api/notes?book_id=${bookId}`);
   return data;
+}
+
+export async function fetchDriveNotes(): Promise<DocumentNotesGroup[]> {
+  try {
+    const { data } = await apiClient.get<DocumentNotesGroup[]>('/api/notes/drive');
+    return data || [];
+  } catch (err) {
+    console.error('Failed to fetch Drive notes:', err);
+    return [];
+  }
 }
 

@@ -288,20 +288,20 @@ export default function AnnotationPanel({
                       ? new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                       : 'Just now'}
                   </span>
-                  <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <div className="flex items-center gap-0.5 opacity-100">
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
                         onPageSelect(item.page, item.type === 'note' ? item.id : undefined);
                       }}
-                      className="p-1 rounded text-zinc-400 hover:text-[var(--color-on-surface)]"
+                      className="p-1 rounded text-zinc-400 hover:text-[var(--color-on-surface)] transition-colors"
                       title="Jump to page"
                     >
                       <ExternalLink size={11} />
                     </button>
                     <button
                       onClick={(e) => { e.stopPropagation(); handleDelete(item); }}
-                      className="p-1 rounded text-zinc-400 hover:text-red-500"
+                      className="p-1 rounded text-zinc-400 hover:text-red-500 transition-colors"
                       title="Delete"
                     >
                       <Trash2 size={11} />

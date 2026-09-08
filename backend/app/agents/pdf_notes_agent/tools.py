@@ -56,7 +56,83 @@ def create_pdf_note(
             )
 
         import base64
+        import re
         b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
+
+        # ── Group & Save note in Google Drive under: "Cloud PDF Reader Notes/<Document Name>/" ──
+        drive_file_id = None
+        drive_web_link = None
+        drive_folder_name = None
+        drive_saved = False
+
+        access_token = tool_context.state.get("access_token")
+        raw_doc_name = tool_context.state.get("document_name")
+        scope_id = tool_context.state.get("scope_id")
+
+        if not raw_doc_name and scope_id:
+            try:
+                from app.configs.db.config import SessionLocal
+                from app.models.document import Document
+                if SessionLocal:
+                    with SessionLocal() as db:
+                        doc = db.query(Document).filter(Document.id == scope_id).first()
+                        if doc and doc.filename:
+                            raw_doc_name = doc.filename
+            except Exception as doc_err:
+                logger.debug("[PDFNotesTool] Could not resolve doc from scope_id: %s", doc_err)
+
+        # Clean document folder name (strip file extension and invalid chars)
+        if raw_doc_name:
+            clean_doc_name = re.sub(r'\.[^.]+$', '', raw_doc_name).strip()
+            clean_doc_name = re.sub(r'[\\/:*?"<>|]', '_', clean_doc_name)
+        else:
+            clean_doc_name = "General Notes"
+
+        if not clean_doc_name:
+            clean_doc_name = "General Notes"
+
+        if access_token:
+            try:
+                from app.services.google_drive_service import google_drive_service
+
+                async def _save_to_drive():
+                    # 1. Ensure folder structure: "Cloud PDF Reader Notes" -> "<clean_doc_name>"
+                    folder_id = await google_drive_service.ensure_folder_path(
+                        token=access_token,
+                        folder_names=["Cloud PDF Reader Notes", clean_doc_name],
+                    )
+                    # 2. Upload the note PDF into the document's folder
+                    uploaded_id = await google_drive_service.upload_pdf_file(
+                        token=access_token,
+                        filename=filename,
+                        content_type="application/pdf",
+                        file_bytes=pdf_bytes,
+                        parent_folder_id=folder_id,
+                    )
+                    # 3. Retrieve file metadata (e.g. webViewLink)
+                    meta = await google_drive_service.get_file_metadata(
+                        token=access_token,
+                        file_id=uploaded_id,
+                    )
+                    return uploaded_id, meta.get("webViewLink")
+
+                if loop.is_running():
+                    with concurrent.futures.ThreadPoolExecutor() as pool:
+                        future = pool.submit(asyncio.run, _save_to_drive())
+                        drive_file_id, drive_web_link = future.result(timeout=45)
+                else:
+                    drive_file_id, drive_web_link = loop.run_until_complete(_save_to_drive())
+
+                drive_saved = True
+                drive_folder_name = clean_doc_name
+                logger.info(
+                    "[PDFNotesTool] Saved note to Google Drive: '%s/%s' (id=%s)",
+                    clean_doc_name,
+                    filename,
+                    drive_file_id,
+                )
+            except Exception as drive_err:
+                logger.warning("[PDFNotesTool] Could not save note to Google Drive: %s", drive_err)
 
         # Store the in-memory PDF in session state so orchestrator forwards it directly to the frontend
         pdf_payload = {
@@ -65,10 +141,19 @@ def create_pdf_note(
             "data": b64_pdf,
             "size_bytes": len(pdf_bytes),
             "summary": summary,
+            "drive_saved": drive_saved,
+            "drive_file_id": drive_file_id,
+            "drive_web_link": drive_web_link,
+            "drive_folder_name": drive_folder_name,
         }
         tool_context.state["generated_pdf"] = pdf_payload
 
         logger.info("[PDFNotesTool] Created in-memory note '%s' -> %s (%d bytes)", title, filename, len(pdf_bytes))
+
+        drive_msg = (
+            f" and automatically saved to Google Drive under 'Cloud PDF Reader Notes/{drive_folder_name}/'"
+            if drive_saved else ""
+        )
 
         return {
             "status": "success",
@@ -76,9 +161,13 @@ def create_pdf_note(
             "filename": filename,
             "size_bytes": len(pdf_bytes),
             "summary": summary,
+            "drive_saved": drive_saved,
+            "drive_file_id": drive_file_id,
+            "drive_web_link": drive_web_link,
+            "drive_folder_name": drive_folder_name,
             "message": (
-                f"PDF notes '{title}' ({len(pdf_bytes)} bytes) have been generated in memory and attached "
-                f"to this message. The frontend will present an immediate download button."
+                f"PDF notes '{title}' ({len(pdf_bytes)} bytes) have been generated in memory{drive_msg} "
+                f"and attached to this message. The frontend will present an immediate download button."
             ),
         }
 

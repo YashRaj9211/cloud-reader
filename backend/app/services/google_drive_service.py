@@ -8,6 +8,18 @@ from app.schemas import SyncData, BookProgress, Book
 DRIVE_HTTP_TIMEOUT = httpx.Timeout(connect=15.0, read=120.0, write=60.0, pool=15.0)
 
 
+class GoogleDriveAuthError(Exception):
+    """Raised when Google Drive API responds with 401 Unauthorized."""
+    pass
+
+
+def check_drive_response(resp: httpx.Response, action_desc: str) -> None:
+    if resp.status_code == 401:
+        raise GoogleDriveAuthError(f"Google Drive authentication failed (401): {resp.text}")
+    if resp.status_code not in (200, 201, 204):
+        raise Exception(f"{action_desc}: {resp.text}")
+
+
 class GoogleDriveService:
     @staticmethod
     async def find_sync_file(token: str) -> Optional[str]:
@@ -15,6 +27,8 @@ class GoogleDriveService:
         url = f"https://www.googleapis.com/drive/v3/files?q={search_query}&fields=files(id)"
         async with httpx.AsyncClient(timeout=DRIVE_HTTP_TIMEOUT) as client:
             resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+            if resp.status_code == 401:
+                raise GoogleDriveAuthError(f"Google Drive authentication failed (401): {resp.text}")
             if resp.status_code != 200:
                 return None
             data = resp.json()
@@ -28,8 +42,7 @@ class GoogleDriveService:
         url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"
         async with httpx.AsyncClient(timeout=DRIVE_HTTP_TIMEOUT) as client:
             resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
-            if resp.status_code != 200:
-                raise Exception(f"Failed to download sync metadata: {resp.text}")
+            check_drive_response(resp, "Failed to download sync metadata")
             try:
                 data = resp.json()
                 # Parse into SyncData schema
@@ -66,8 +79,7 @@ class GoogleDriveService:
                 },
                 content=body,
             )
-            if resp.status_code not in (200, 201):
-                raise Exception(f"Failed to create sync metadata file: {resp.text}")
+            check_drive_response(resp, "Failed to create sync metadata file")
             return resp.json()["id"]
 
     @staticmethod
@@ -83,8 +95,7 @@ class GoogleDriveService:
                 },
                 content=body,
             )
-            if resp.status_code != 200:
-                raise Exception(f"Failed to update sync metadata: {resp.text}")
+            check_drive_response(resp, "Failed to update sync metadata")
 
     @staticmethod
     async def find_or_create_sync_file(token: str) -> Tuple[str, SyncData]:
@@ -93,6 +104,8 @@ class GoogleDriveService:
             try:
                 sync_data = await GoogleDriveService.download_sync_data(token, file_id)
                 return file_id, sync_data
+            except GoogleDriveAuthError:
+                raise
             except Exception:
                 sync_data = SyncData(books={})
                 return file_id, sync_data
@@ -119,8 +132,7 @@ class GoogleDriveService:
         )
         async with httpx.AsyncClient(timeout=DRIVE_HTTP_TIMEOUT) as client:
             resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
-            if resp.status_code != 200:
-                raise Exception(f"Failed to fetch file list: {resp.text}")
+            check_drive_response(resp, "Failed to fetch file list")
             data = resp.json()
             return data.get("files", [])
 
@@ -129,8 +141,7 @@ class GoogleDriveService:
         url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"
         async with httpx.AsyncClient(timeout=DRIVE_HTTP_TIMEOUT) as client:
             resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
-            if resp.status_code != 200:
-                raise Exception(f"Failed to download PDF content: {resp.text}")
+            check_drive_response(resp, "Failed to download PDF content")
             return resp.content
 
     @staticmethod
@@ -254,6 +265,69 @@ class GoogleDriveService:
             return resp.json()
 
     @staticmethod
+    async def get_file_metadata(token: str, file_id: str) -> Dict[str, Any]:
+        """
+        Retrieves metadata (id, name, webViewLink, parents) for a given Google Drive file.
+        """
+        url = f"https://www.googleapis.com/drive/v3/files/{file_id}?fields=id,name,webViewLink,parents"
+        async with httpx.AsyncClient(timeout=DRIVE_HTTP_TIMEOUT) as client:
+            resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+            if resp.status_code != 200:
+                return {}
+            return resp.json()
+
+    @staticmethod
+    async def ensure_folder_path(
+        token: str,
+        folder_names: List[str],
+        parent_id: Optional[str] = None,
+    ) -> str:
+        """
+        Walks a hierarchy of folder names (e.g. ['Cloud PDF Reader Notes', 'Machine Learning']),
+        finds or creates each folder in sequence, and returns the final destination folder ID.
+        """
+        current_parent_id = parent_id
+        for raw_name in folder_names:
+            name = (raw_name or "").strip()
+            if not name:
+                continue
+
+            # Query existing folders under current_parent_id with this name
+            query_parts = [
+                "mimeType = 'application/vnd.google-apps.folder'",
+                "trashed = false",
+                f"name = '{name.replace("'", "\\'")}'",
+            ]
+            if current_parent_id:
+                query_parts.append(f"'{current_parent_id}' in parents")
+
+            search_query = urllib.parse.quote(" and ".join(query_parts))
+            url = f"https://www.googleapis.com/drive/v3/files?q={search_query}&fields=files(id,name)&pageSize=1"
+
+            async with httpx.AsyncClient(timeout=DRIVE_HTTP_TIMEOUT) as client:
+                resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+                matched_folder_id = None
+                if resp.status_code == 200:
+                    files = resp.json().get("files", [])
+                    if files:
+                        matched_folder_id = files[0]["id"]
+
+                if not matched_folder_id:
+                    # Folder does not exist, create it
+                    created = await GoogleDriveService.create_folder(
+                        token=token,
+                        name=name,
+                        parent_folder_id=current_parent_id,
+                    )
+                    matched_folder_id = created["id"]
+
+                current_parent_id = matched_folder_id
+
+        if not current_parent_id:
+            raise Exception("Failed to resolve destination folder in Google Drive.")
+        return current_parent_id
+
+    @staticmethod
     async def update_folder(
         token: str,
         folder_id: str,
@@ -355,6 +429,107 @@ class GoogleDriveService:
             if resp_patch.status_code != 200:
                 raise Exception(f"Failed to remove file from directory: {resp_patch.text}")
             return resp_patch.json()
+
+
+    @staticmethod
+    async def get_notes_folder_ids(token: str) -> set[str]:
+        """
+        Discovers and returns all folder IDs belonging to the AI notes folder structure:
+        the root 'Cloud PDF Reader Notes' folder and all subfolders under it.
+        Used to filter out AI-generated note PDFs from the primary books library and folder counts.
+        """
+        notes_folder_ids: set[str] = set()
+        try:
+            # 1. Find root folder 'Cloud PDF Reader Notes'
+            search_query = urllib.parse.quote(
+                "mimeType = 'application/vnd.google-apps.folder' and trashed = false and name = 'Cloud PDF Reader Notes'"
+            )
+            url = f"https://www.googleapis.com/drive/v3/files?q={search_query}&fields=files(id,name)"
+            async with httpx.AsyncClient(timeout=DRIVE_HTTP_TIMEOUT) as client:
+                resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+                if resp.status_code != 200:
+                    return notes_folder_ids
+                files = resp.json().get("files", [])
+                if not files:
+                    return notes_folder_ids
+
+                for f in files:
+                    root_id = f.get("id")
+                    if root_id:
+                        notes_folder_ids.add(root_id)
+
+                # 2. Find all child subfolders under all root notes folder(s)
+                for root_id in list(notes_folder_ids):
+                    sub_folders = await GoogleDriveService.list_folders(token, parent_id=root_id)
+                    for sf in sub_folders:
+                        sf_id = sf.get("id")
+                        if sf_id:
+                            notes_folder_ids.add(sf_id)
+        except Exception:
+            pass
+        return notes_folder_ids
+
+    @staticmethod
+    async def list_drive_notes_by_document(token: str) -> List[Dict[str, Any]]:
+        """
+        Lists AI-generated notes stored in Google Drive, grouped by document folder:
+        Cloud PDF Reader Notes / <Document Name> / <notes.pdf>
+        Returns a structured list of document folder groups with their respective note items.
+        """
+        groups: List[Dict[str, Any]] = []
+        try:
+            # 1. Find root folder 'Cloud PDF Reader Notes'
+            search_query = urllib.parse.quote(
+                "mimeType = 'application/vnd.google-apps.folder' and trashed = false and name = 'Cloud PDF Reader Notes'"
+            )
+            url = f"https://www.googleapis.com/drive/v3/files?q={search_query}&fields=files(id,name)"
+            async with httpx.AsyncClient(timeout=DRIVE_HTTP_TIMEOUT) as client:
+                resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+                if resp.status_code != 200:
+                    return groups
+                root_files = resp.json().get("files", [])
+                if not root_files:
+                    return groups
+
+                # 2. For each root folder, retrieve document subfolders
+                for root_entry in root_files:
+                    root_id = root_entry["id"]
+                    subfolders = await GoogleDriveService.list_folders(token, parent_id=root_id)
+                    for sf in subfolders:
+                        folder_id = sf.get("id")
+                        folder_name = sf.get("name", "General Notes")
+
+                        # List PDFs inside this document folder
+                        pdf_files = await GoogleDriveService.list_pdf_files(token, folder_id=folder_id)
+                        note_items = []
+                        for pdf in pdf_files:
+                            file_id = pdf.get("id")
+                            fname = pdf.get("name", "Untitled Note.pdf")
+                            size_val = int(pdf["size"]) if pdf.get("size") else None
+                            # Retrieve webViewLink if available or construct drive link
+                            note_items.append({
+                                "id": file_id,
+                                "filename": fname,
+                                "title": fname.replace(".pdf", "").replace("_", " ").replace("-", " "),
+                                "size": size_val,
+                                "created_time": pdf.get("createdTime"),
+                                "modified_time": pdf.get("modifiedTime"),
+                                "folder_id": folder_id,
+                                "document_name": folder_name,
+                                "web_view_link": f"https://drive.google.com/file/d/{file_id}/view",
+                            })
+
+                        if note_items or folder_id:
+                            groups.append({
+                                "folder_id": folder_id,
+                                "document_name": folder_name,
+                                "created_time": sf.get("createdTime"),
+                                "modified_time": sf.get("modifiedTime"),
+                                "notes": note_items,
+                            })
+        except Exception:
+            pass
+        return groups
 
 
 google_drive_service = GoogleDriveService()

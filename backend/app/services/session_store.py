@@ -48,11 +48,19 @@ class SessionStore:
             _memory_session_store[session_id] = session_data
 
     @classmethod
-    async def get_session(cls, session_id: str) -> Optional[Dict[str, Any]]:
+    async def get_session(
+        cls,
+        session_id: str,
+        refresh_ttl: bool = True,
+        ttl_seconds: int = SESSION_CACHE_TTL,
+    ) -> Optional[Dict[str, Any]]:
         try:
             redis_client = get_async_redis_client()
             raw_data = await redis_client.get(cls._key(session_id))
             if raw_data:
+                if refresh_ttl:
+                    # Extend TTL for active session (sliding 15-day window)
+                    await redis_client.expire(cls._key(session_id), ttl_seconds)
                 return json.loads(raw_data)
         except Exception as e:
             logger.warning(f"Redis unavailable for retrieving session, checking memory fallback: {e}")
@@ -66,11 +74,20 @@ class SessionStore:
         new_access_token: str,
         expires_at: Optional[float] = None,
         new_refresh_token: Optional[str] = None,
+        user: Optional[Dict[str, Any]] = None,
         ttl_seconds: int = SESSION_CACHE_TTL,
     ) -> None:
-        session_data = await cls.get_session(session_id)
+        session_data = await cls.get_session(session_id, refresh_ttl=False)
         if not session_data:
-            return
+            if user:
+                session_data = {
+                    "user": user,
+                    "access_token": new_access_token,
+                    "refresh_token": new_refresh_token,
+                    "expires_at": expires_at,
+                }
+            else:
+                return
 
         session_data["access_token"] = new_access_token
         if expires_at is not None:

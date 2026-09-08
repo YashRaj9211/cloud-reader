@@ -106,7 +106,12 @@ class GoogleAuthService:
         raise Exception("Access token is invalid or expired, and cannot be refreshed.")
 
     @staticmethod
-    def create_session_token(user: User, access_token: str, refresh_token: Optional[str] = None) -> str:
+    def create_session_token(
+        user: User,
+        access_token: str,
+        refresh_token: Optional[str] = None,
+        expires_in: int = 3600,
+    ) -> str:
         now = datetime.now(timezone.utc)
         payload = {
             "sub": user.id,
@@ -115,8 +120,9 @@ class GoogleAuthService:
             "picture": user.picture,
             "access_token": access_token,
             "refresh_token": refresh_token,
+            "access_token_expires_at": int(now.timestamp()) + expires_in,
             "iat": int(now.timestamp()),
-            "exp": int((now + timedelta(days=30)).timestamp()),
+            "exp": int((now + timedelta(days=15)).timestamp()),  # 15 days session lifetime
         }
         return jwt.encode(payload, SESSION_SECRET, algorithm="HS256")
 

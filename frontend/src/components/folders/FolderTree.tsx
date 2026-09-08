@@ -162,7 +162,7 @@ export const FolderTree: React.FC<FolderTreeProps> = ({ onSelectFolder }) => {
                     setEditingFolderId(folder.id);
                     setEditNameVal(folder.name);
                   }}
-                  className="opacity-0 group-hover:opacity-100 text-stone-400 hover:text-stone-600 p-0.5 transition-opacity"
+                  className="text-stone-400 hover:text-stone-600 dark:hover:text-stone-300 p-1 transition-colors"
                   title="Rename"
                 >
                   <Edit2 className="w-3 h-3" />
@@ -172,7 +172,7 @@ export const FolderTree: React.FC<FolderTreeProps> = ({ onSelectFolder }) => {
                     e.stopPropagation();
                     deleteFolder(folder.id);
                   }}
-                  className="opacity-0 group-hover:opacity-100 text-stone-400 hover:text-rose-500 p-0.5 transition-opacity"
+                  className="text-stone-400 hover:text-rose-500 p-1 transition-colors"
                   title="Delete"
                 >
                   <Trash2 className="w-3 h-3" />

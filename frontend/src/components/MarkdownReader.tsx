@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Copy, Check, FileText, Sparkles, BookOpen } from 'lucide-react';
+import { Copy, Check, FileText, Sparkles } from 'lucide-react';
 import { Button } from './ui/Button';
+import { BookLoader, BookAsciiIcon } from './ui/BookLoader';
 
 export interface MarkdownReaderProps {
   markdown: string | null;
@@ -26,9 +27,15 @@ export const MarkdownReader: React.FC<MarkdownReaderProps> = ({
 
   if (isLoading) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-8 text-stone-500">
-        <div className="animate-spin rounded-full h-8 w-8 border-2 border-[#fa5d19] border-t-transparent mb-3" />
-        <p className="text-sm font-medium">Extracting parsed Markdown document...</p>
+      <div className="flex-1 flex flex-col items-center justify-center p-8">
+        <BookLoader
+          size="md"
+          color="brand"
+          text="Extracting parsed Markdown document…"
+          subtext="Converting layout and structural sections"
+          showGlow
+          progress={true}
+        />
       </div>
     );
   }
@@ -36,8 +43,8 @@ export const MarkdownReader: React.FC<MarkdownReaderProps> = ({
   if (!markdown) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-8 text-center max-w-md mx-auto">
-        <div className="w-12 h-12 rounded-2xl bg-[#fa5d19]/10 text-[#fa5d19] flex items-center justify-center mb-3">
-          <BookOpen className="w-6 h-6" />
+        <div className="w-14 h-14 rounded-2xl bg-[#fa5d19]/10 text-[#fa5d19] flex items-center justify-center mb-3">
+          <BookAsciiIcon size={32} animated={false} color="brand" />
         </div>
         <h3 className="text-base font-semibold text-stone-900 dark:text-stone-100 mb-1">
           No Markdown Extracted Yet

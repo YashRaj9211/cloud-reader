@@ -30,6 +30,7 @@ export interface Highlight {
   text?: string;
   note?: string;
   createdAt: string;
+  rects?: { x: number; y: number; width: number; height: number }[];
 }
 
 export interface StickyNote {
@@ -184,6 +185,10 @@ export interface GeneratedPdfPayload {
   data: string; // Base64 encoded PDF bytes
   size_bytes: number;
   summary?: string;
+  drive_saved?: boolean;
+  drive_file_id?: string | null;
+  drive_web_link?: string | null;
+  drive_folder_name?: string | null;
 }
 
 export interface ChatMessageResponse {
@@ -250,4 +255,24 @@ export interface QueryResponse {
   query: string;
   scope: QueryScope;
   results: QueryChunkResult[];
+}
+
+export interface DriveNoteItem {
+  id: string;
+  filename: string;
+  title: string;
+  size?: number | null;
+  created_time?: string;
+  modified_time?: string;
+  folder_id: string;
+  document_name: string;
+  web_view_link?: string;
+}
+
+export interface DocumentNotesGroup {
+  folder_id: string;
+  document_name: string;
+  created_time?: string;
+  modified_time?: string;
+  notes: DriveNoteItem[];
 }

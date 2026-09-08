@@ -102,8 +102,8 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         expires_at = None
 
         if session_data:
-            # Check Redis session store first
-            redis_session = await session_store.get_session(session_id)
+            # Check Redis session store first (and touch sliding TTL)
+            redis_session = await session_store.get_session(session_id, refresh_ttl=True)
             if redis_session:
                 user_data = redis_session.get("user")
                 access_token = redis_session.get("access_token")
@@ -119,11 +119,16 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 }
                 access_token = session_data.get("access_token")
                 refresh_token = session_data.get("refresh_token")
+                expires_at = session_data.get("access_token_expires_at")
+                if not expires_at:
+                    iat = session_data.get("iat")
+                    if iat:
+                        expires_at = iat + 3600
 
         if user_data and access_token:
             # Step 2: Check if access token is expired or close to expiring (within 60s)
             now = time.time()
-            is_expired = expires_at and expires_at <= (now + 60)
+            is_expired = (expires_at is None) or (expires_at <= (now + 60))
 
             if is_expired and refresh_token:
                 try:
@@ -132,18 +137,22 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                     access_token = new_tokens.get("access_token", access_token)
                     new_expires_in = new_tokens.get("expires_in", 3600)
                     expires_at = now + new_expires_in
+                    new_refresh = new_tokens.get("refresh_token") or refresh_token
 
                     # Save refreshed token in Redis to avoid subsequent refresh calls
                     await session_store.update_access_token(
                         session_id=session_id,
                         new_access_token=access_token,
                         expires_at=expires_at,
-                        new_refresh_token=new_tokens.get("refresh_token"),
+                        new_refresh_token=new_refresh,
+                        user=user_data,
                     )
                     logger.info("Successfully refreshed expired Google OAuth access token")
                 except Exception as e:
                     logger.warning(f"Failed to refresh access token: {e}")
-                    return
+                    if expires_at and expires_at <= now:
+                        # Expired access token that cannot be refreshed should not proceed
+                        return
 
             user = User(
                 id=user_data.get("id", ""),
@@ -153,6 +162,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             )
             request.state.user = user
             request.state.access_token = access_token
+            request.state.refresh_token = refresh_token
             request.state.session_id = session_id
             return
 

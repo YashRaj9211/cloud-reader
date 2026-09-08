@@ -1,5 +1,6 @@
 import React from 'react';
 import { motion, HTMLMotionProps } from 'framer-motion';
+import { BookAsciiIcon } from './BookLoader';
 
 export interface ButtonProps extends Omit<HTMLMotionProps<'button'>, 'children'> {
   variant?: 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger';
@@ -57,7 +58,12 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
         {...props}
       >
         {isLoading ? (
-          <span className="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin mr-1" />
+          <BookAsciiIcon
+            size={size === 'xs' ? 14 : size === 'sm' ? 16 : size === 'lg' ? 20 : 18}
+            animated
+            color="currentColor"
+            className="mr-1"
+          />
         ) : (
           leftIcon && <span className="shrink-0">{leftIcon}</span>
         )}

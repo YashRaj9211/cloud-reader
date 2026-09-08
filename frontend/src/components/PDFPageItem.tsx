@@ -1045,6 +1045,13 @@ function PDFPageItemInner({
     const pw = pageBox.width;
     const ph = pageBox.height;
 
+    const rects = selectionBar.rects.map(r => ({
+      x: ((r.left - pageBox.left) / pw) * 100,
+      y: ((r.top - pageBox.top) / ph) * 100,
+      width: ((r.right - r.left) / pw) * 100,
+      height: ((r.bottom - r.top) / ph) * 100,
+    }));
+
     // Merge all rects into a single bounding box (simplest correct approach)
     const merged = selectionBar.rects.reduce(
       (acc, r) => ({
@@ -1071,6 +1078,7 @@ function PDFPageItemInner({
       color: 'rgba(250,200,0,0.35)',
       text: selectionBar.text,
       createdAt: new Date().toISOString(),
+      rects,
     } as any);
 
     window.getSelection()?.removeAllRanges();
@@ -1215,23 +1223,50 @@ function PDFPageItemInner({
             style={{ overflow: 'visible', pointerEvents: 'none' }}
           >
             {/* Legacy rect highlights */}
-            {pageHighlights.map((h) => (
-              <rect
-                key={h.id}
-                x={`${h.x}%`}
-                y={`${h.y}%`}
-                width={`${h.width}%`}
-                height={`${h.height}%`}
-                fill={h.color}
-                style={{
-                  pointerEvents: toolMode === 'eraser' ? 'all' : 'none',
-                  cursor: toolMode === 'eraser' ? 'pointer' : 'default',
-                }}
-                onDoubleClick={() => {
-                  if (window.confirm('Delete highlight?')) onDeleteHighlight(h.id);
-                }}
-              />
-            ))}
+            {pageHighlights.map((h) => {
+              if (h.rects && h.rects.length > 0) {
+                return (
+                  <g
+                    key={h.id}
+                    style={{
+                      pointerEvents: toolMode === 'eraser' ? 'all' : 'none',
+                      cursor: toolMode === 'eraser' ? 'pointer' : 'default',
+                    }}
+                    onDoubleClick={() => {
+                      if (window.confirm('Delete highlight?')) onDeleteHighlight(h.id);
+                    }}
+                  >
+                    {h.rects.map((r, i) => (
+                      <rect
+                        key={`${h.id}-${i}`}
+                        x={`${r.x}%`}
+                        y={`${r.y}%`}
+                        width={`${r.width}%`}
+                        height={`${r.height}%`}
+                        fill={h.color}
+                      />
+                    ))}
+                  </g>
+                );
+              }
+              return (
+                <rect
+                  key={h.id}
+                  x={`${h.x}%`}
+                  y={`${h.y}%`}
+                  width={`${h.width}%`}
+                  height={`${h.height}%`}
+                  fill={h.color}
+                  style={{
+                    pointerEvents: toolMode === 'eraser' ? 'all' : 'none',
+                    cursor: toolMode === 'eraser' ? 'pointer' : 'default',
+                  }}
+                  onDoubleClick={() => {
+                    if (window.confirm('Delete highlight?')) onDeleteHighlight(h.id);
+                  }}
+                />
+              );
+            })}
 
             {/* Ink strokes + freehand highlights */}
             {pageInkStrokes.map((s) => inkSvgPath(s, pageSize.w, pageSize.h))}
@@ -1358,7 +1393,8 @@ function PDFPageItemInner({
                   e.stopPropagation();
                   onDeleteTextBox(tb.id);
                 }}
-                className="absolute -top-2 -right-2 p-0.5 bg-red-500 text-white rounded-full opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                className="absolute -top-2 -right-2 p-0.5 bg-red-500 text-white rounded-full opacity-90 hover:opacity-100 transition-opacity cursor-pointer shadow-xs"
+                title="Delete text box"
               >
                 <X size={8} />
               </button>

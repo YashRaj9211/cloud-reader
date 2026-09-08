@@ -1,11 +1,21 @@
-from typing import List
+from typing import List, Dict, Any
 from app.schemas import User
+from app.services.google_drive_service import google_drive_service
 
 
 async def list_notes_controller(auth_data: tuple[User, str]) -> List[dict]:
     """Returns notes for the current authenticated user"""
     user, _ = auth_data
-    # ponytail: Return empty list until database persistence model is wired.
-    # Ceiling: In-memory/sync-file notes handled via books progress sync.
-    # Upgrade path: Connect to PostgreSQL notes table via SQLAlchemy session.
     return []
+
+
+async def list_drive_notes_controller(auth_data: tuple[User, str]) -> List[Dict[str, Any]]:
+    """
+    Returns AI-generated note PDFs stored in Google Drive,
+    organized by document folder name under 'Cloud PDF Reader Notes/<Document Name>/<notes.pdf>'.
+    """
+    _, token = auth_data
+    if not token:
+        return []
+    return await google_drive_service.list_drive_notes_by_document(token)
+

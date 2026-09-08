@@ -10,13 +10,21 @@
 
 ### 1. Cloud Storage & Google Drive Synchronization
 
-- **Google OAuth 2.0 & Session Management**: Secure user authentication with Google Identity, token refresh, and session storage.
+- **Google OAuth 2.0 & 15-Day Persistent Session Management**:
+  - Secure user authentication with Google Identity, offline refresh token capture, and a **15-day persistent session** (`1,296,000` seconds) backed by Redis and signed HS256 JWT tokens.
+  - **Sliding Inactivity Window**: Active requests touch and extend the 15-day TTL in Redis.
+  - **Transparent Background Token Refresh**: The authentication middleware monitors the 1-hour Google access token expiration timestamp (embedded in both Redis and JWT claims via `access_token_expires_at`). Expired tokens are refreshed automatically in the background using `refresh_token` without user re-authentication.
+  - **Graceful Error Translation**: Google Drive 401 unauthenticated errors are surfaced as HTTP 401 rather than 500 server crashes, ensuring clean frontend interceptor redirects if credentials are explicitly revoked by the user.
 - **Drive Integration**: Files and book metadata are synchronized directly with user storage (`drive.file` scope).
 - **Directory & Folder Management**: Organizing PDFs into directories, virtual paths, and cloud folders.
 
 ### 2. PDF Reader & Rich Annotation Engine
 
-- **PDF.js Engine**: Continuous smooth scrolling, thumbnail navigation, responsive zoom, jumping to pages, and dark/sepia reading modes.
+- **PDF.js Engine & Reading Modes**:
+  - **Single Page Mode as Default**: The reader defaults to focused Single Page view, optimizing rendering resources and reducing initial paint overhead.
+  - **Switchable Continuous Scroll**: Users can toggle between Single Page and Continuous Scroll with virtualization via the toolbar icon.
+  - **Persistent User Preference (`cloudreader_is_continuous`)**: Toggling scroll mode automatically writes the preference to `localStorage`, persisting user view choices across sessions and document changes.
+  - Continuous smooth scrolling, thumbnail navigation, responsive zoom, jumping to pages, and dark/sepia reading modes.
 - **Performance Optimizations**:
   - **Page Virtualization**: In continuous scroll mode, only the current page ±2 pages are mounted in the DOM. All other pages are represented by height-preserving spacer `div`s, preventing thousands of canvas elements from being created for large PDFs.
   - **Canvas Eviction**: When a page scrolls outside the virtualization window, its canvas backing store is cleared and its dimensions zeroed to release GPU/CPU memory immediately.
@@ -137,11 +145,50 @@
     4. **Failure State (`FAILED`)**: Displays **`Index Failed • Retry`** with error tooltips and one-click retry trigger.
 - **Minimal, Uncluttered Library Sidebar with Context Menu (`DocumentSidebar.tsx`)**:
   - Keeps the document list ultra-clean and distraction-free: displays only the truncated file name, reading progress fraction, and circular progress gauge.
-  - Replaced inline badges and direct delete icon with a subtle three-dot context menu (`MoreVertical`):
+  - Replaced inline badges and direct delete icon with a persistent three-dot context menu (`MoreVertical`):
     - **Remove from Index** (shown only for indexed documents): Purges document vector embeddings from ChromaDB, deletes parsed markdown and storage artifacts, and resets the document's indexing state to unindexed without deleting the PDF file (`DELETE /api/books/{book_id}/index`).
     - **Index for AI** (shown for unindexed documents): Dispatches the document into the Kafka pipeline.
     - **Delete**: Safely removes the document from Google Drive and purges sync entries.
     - Click-outside backdrop dismissal and extensible for future actions.
+  - **Touch & Mobile Optimized Action Icon Visibility**: Removed hover-dependent hidden opacity (`opacity-0 group-hover:opacity-100`) from all primary action triggers across the sidebar, folder management (`FolderTree`), citation cards, annotation panels, and document viewers. Icons and action buttons remain visible by default on mobile touchscreens without requiring mouse hover states.
+
+### 6. Google Drive Hierarchical Notes Organization & Dedicated Notes Tab
+- **Exclusion from General Documents (`Files` tab)**:
+  - AI-generated note PDFs stored inside `Cloud PDF Reader Notes` (or its document subfolders) are explicitly excluded from the main document library list (`/api/books`) and general folder book counts (`/api/directories`).
+  - Ensures regular reading materials remain uncluttered while AI revision notes are sequestered into their dedicated section.
+- **Document-Grouped Cloud Drive Storage (`Cloud PDF Reader Notes/<Document Name>/`)**:
+  - Automatically captures and saves agent-generated study notes into user's Google Drive inside an organized directory hierarchy:
+    - Root folder: `Cloud PDF Reader Notes/`
+    - Subfolder: `<Clean Document Name>/` (derived from document scope or session metadata; falls back to `General Notes/` for cross-document queries)
+    - File: `<Note Title>.pdf`
+  - Leverages user OAuth access token via `google_drive_service.ensure_folder_path` which discovers or creates each level of the directory hierarchy without duplication.
+  - Returns Google Drive metadata (`drive_file_id`, `drive_folder_name`, `drive_web_link`) back to the frontend through ADK stream events.
+  - Chat and export views display a **Saved in Google Drive: <Document Name>** badge and a direct **Open in Google Drive** deep link.
+  - Provides a dedicated `POST /api/notes/save-to-drive` endpoint for on-demand synchronization or manual re-uploading from client buffers.
+- **Dedicated Sidebar Notes Tab (`DocumentSidebar.tsx`)**:
+  - Dedicated **Notes** tab in the library sidebar (alongside **Files** and **Folders**).
+  - Fetches and displays AI note groups via `GET /api/notes/drive`.
+  - Accordion hierarchy per document: Document folders are clearly labelled by document name with item count badges. Expanding a folder lists all AI note PDFs generated for that document with creation dates, file sizes, direct reader preview (`selectBook`), and Google Drive deep links.
+  - Page sticky annotations remain accessible in a complementary sub-section below the document notes hierarchy.
+
+### 7. Modular ASCII Book Loader & Micro-Icon Component System (`BookLoader` / `BookAsciiIcon`)
+- **8-Frame Sequential Page-Flipping Animation (`BOOK_ASCII_FRAMES`)**:
+  - Custom monospace ASCII art derived directly from `frontend/book.txt` representing an open book.
+  - Smooth 8-frame sequential animation simulating authentic page turns: peeling up from the right stack, rising towards the spine apex, crossing vertical center, curving leftward, and settling flat onto the left leaf stack.
+  - Constant 42-character width and 17-line height matrix preventing any DOM jitter, font shifting, or layout reflow during animation cycles.
+- **Dual Component Architecture**:
+  - **`BookLoader`**: Versatile loading component supporting size scales (`xs`, `sm`, `md`, `lg`, `xl`, `fullscreen`), color themes (`brand`, `amber`, `emerald`, `cyan`, `violet`, `monochrome`), glowing radial backdrops (`showGlow`), indeterminate progress bars, and informative status/subtext strings.
+  - **`BookAsciiIcon`**: Ultra-compact, vector-scaled icon (14px to 32px+) powered by an SVG `<text>` / `viewBox="0 0 410 260"` wrapper. Serves as a direct drop-in replacement for standard icon fonts (Lucide) across buttons, header badges, and navigation bars with zero layout overflow.
+- **Ubiquitous System Integration**:
+  - **`LoadingScreen.tsx`**: Fullscreen initial workspace synchronization overlay.
+  - **`PDFReader.tsx`**: High-contrast, glowing document rendering overlay.
+  - **`MarkdownReader.tsx`**: Extracted Markdown parsing & layout extraction loading state.
+  - **`MainDashboard.tsx`**: Document binary downloading overlay, background saving indicator, and Kafka vector indexing progress pill.
+  - **`BookAIPanel.tsx`**: Assistant vector indexing view, chat message streaming indicator, and study notes generation pipeline items.
+  - **`DocumentSidebar.tsx`**: Google Drive notes synchronization loading state.
+  - **`CommandPalette.tsx`**: ChromaDB vector search query state.
+  - **`Button.tsx`**: Global animated loading state across all application buttons.
+  - **`IndexingProgressBar.tsx`**: Compact inline document processing indicator.
 
 ---
 
@@ -164,8 +211,9 @@
 - **Styling**: Tailwind CSS + Custom Design System (`index.css`)
 - **PDF Engine**: PDF.js (`pdfjs-dist`)
 - **Interactive Animation Engine**: p5.js 1.11.3 (`P5Renderer`) in sandboxed iframes + declarative `AnimationPlayer`
+- **ASCII Animation Engine**: 8-frame sequential page-flipping book animation (`BookLoader`, `BookAsciiIcon`) with SVG vector scaling and customizable glow effects
 - **State Management**: Zustand / React Hooks
-- **Icons & UI**: Lucide React, Radix UI primitives, Canvas 2D overlay
+- **Icons & UI**: Lucide React, Radix UI primitives, Canvas 2D overlay, Modular ASCII Book Icon
 
 ---
 

@@ -4,29 +4,43 @@ This document details the primary lifecycle and data flows within **Cloud PDF Re
 
 ---
 
-## 1. Authentication & Session Flow
+## 1. Authentication, 15-Day Session & Token Refresh Flow
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User
     participant Frontend as Frontend (React / Vite)
+    participant Middleware as Auth Middleware
     participant Backend as FastAPI Backend
-    participant Google as Google Identity & OAuth2
+    participant Redis as Redis Session Store (15-Day TTL)
+    participant Google as Google OAuth & Drive
     participant DB as Neon PostgreSQL
 
     User->>Frontend: Click "Sign in with Google"
-    Frontend->>Backend: GET /api/auth/url (passes state & configured frontend/origin)
-    Backend-->>Frontend: Return Google OAuth authorization URL
+    Frontend->>Backend: GET /api/auth/url (passes state & origin)
+    Backend-->>Frontend: Return Google OAuth authorization URL (access_type=offline, prompt=consent)
     Frontend->>Google: Redirect to OAuth Consent Screen
     User->>Google: Consent & Authenticate
     Google-->>Backend: Redirect with auth code (/api/auth/callback)
     Backend->>Google: Exchange code for Access & Refresh Tokens
-    Google-->>Backend: Access token, Refresh token, Profile info
-    Backend->>DB: Upsert User record & OAuth credentials
-    Backend-->>Frontend: Redirect to FRONTEND_URL or client state (?auth_success=1&token=...)
-    Frontend->>Backend: GET /api/auth/me (Validate session)
-    Backend-->>Frontend: User profile data
+    Google-->>Backend: Access token (1h), Refresh token, Profile info
+    Backend->>Redis: Save session (TTL = 15 days, access_token, refresh_token, expires_at)
+    Backend->>DB: Upsert User record
+    Backend-->>Frontend: Redirect (?auth_success=1&token=JWT) + Set 15-Day HttpOnly Cookie
+    
+    Note over Frontend,Google: Subsequent Requests (within 15 days)
+    Frontend->>Middleware: API Request with Bearer Token / Cookie
+    Middleware->>Redis: Get session & Touch TTL (Slide 15-day window)
+    alt Access token is expired (>= 1 hour) and refresh token present
+        Middleware->>Google: POST /token (grant_type=refresh_token)
+        Google-->>Middleware: New Access Token (1h)
+        Middleware->>Redis: Update access_token & new expires_at (Reset 15-day TTL)
+    end
+    Middleware->>Backend: Forward request with valid access token
+    Backend->>Google: Call Drive API (list_books, sync, etc.)
+    Google-->>Backend: 200 OK Response
+    Backend-->>Frontend: Success Response
 ```
 
 ---
@@ -403,3 +417,181 @@ sequenceDiagram
     Reader->>Reader: Release scroll-lock (isScrollingProgrammatically = false)
     Note over Reader: Normal scroll spy resumes for subsequent user reading gestures
 ```
+
+---
+
+## 6. Agent-Generated Notes & Google Drive Document-Grouped Storage Flow
+
+When the AI agent generates study notes via the `pdf_notes_agent`, the document is automatically compiled in memory and organized directly into the user's Google Drive inside a folder named after the document.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant Frontend as Frontend (ChatDrawer / ChatMessageList)
+    participant ChatCtrl as Chat Controller (FastAPI)
+    participant Orchestrator as ADK Orchestrator
+    participant NotesAgent as pdf_notes_agent & create_pdf_note
+    participant Playwright as Playwright Chromium
+    participant Drive as Google Drive Service & API
+    participant DriveCloud as User's Google Drive
+
+    User->>Frontend: "Generate PDF study notes for this document"
+    Frontend->>ChatCtrl: POST /api/chat/sessions/{id}/messages (SSE)
+    ChatCtrl->>ChatCtrl: Lookup Document.filename from session.scope_id
+    ChatCtrl->>Orchestrator: execute_turn_stream(access_token, document_name)
+    Orchestrator->>NotesAgent: Delegate note generation
+    NotesAgent->>Playwright: generate_pdf_notes(title, html_body)
+    Playwright-->>NotesAgent: Return in-memory raw pdf_bytes & filename
+
+    alt Google Drive Access Token Present
+        NotesAgent->>Drive: ensure_folder_path(["Cloud PDF Reader Notes", "<Clean Document Name>"])
+        Drive->>DriveCloud: Find or create "Cloud PDF Reader Notes"
+        Drive->>DriveCloud: Find or create "<Clean Document Name>" folder
+        Drive-->>NotesAgent: Return doc_folder_id
+        NotesAgent->>Drive: upload_pdf_file(pdf_bytes, parent=doc_folder_id)
+        Drive->>DriveCloud: Multipart upload PDF to document folder
+        Drive-->>NotesAgent: Return file_id & webViewLink
+    end
+
+    NotesAgent->>Orchestrator: Set state["generated_pdf"] with Drive metadata
+    Orchestrator-->>ChatCtrl: Stream "done" event with generated_pdf payload
+    ChatCtrl-->>Frontend: SSE final_payload (data, filename, drive_saved, drive_folder_name, drive_web_link)
+    Frontend->>User: Render PDF Notes Card with "Saved in Google Drive: <DocName>", "Download", & "Drive" link
+```
+
+---
+
+## 7. AI Notes Segregation & Sidebar Notes Tab Retrieval Flow
+
+AI-generated note PDFs are filtered out of the general `Files` library and rendered under the sidebar's **Notes** tab organized by document folder.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant Sidebar as DocumentSidebar (Notes Tab)
+    participant Store as Zustand Store
+    participant NotesRouter as Notes Router (GET /api/notes/drive)
+    participant BooksRouter as Books Router (GET /api/books)
+    participant DriveSvc as GoogleDriveService
+    participant Drive as Google Drive API
+
+    Note over BooksRouter,Drive: General Documents Exclusion
+    User->>Sidebar: View "Files" Tab
+    Sidebar->>Store: loadLibrary()
+    Store->>BooksRouter: GET /api/books
+    BooksRouter->>DriveSvc: list_pdf_files(token) & get_notes_folder_ids(token)
+    DriveSvc->>Drive: Find "Cloud PDF Reader Notes" & subfolders
+    Drive-->>DriveSvc: Return notes_folder_ids
+    BooksRouter->>BooksRouter: Filter OUT any PDF whose parents intersect notes_folder_ids
+    BooksRouter-->>Store: Return books (only primary user reading documents)
+    Store-->>Sidebar: Render cleanly filtered Files list
+
+    Note over Sidebar,NotesRouter: Notes Tab Grouped Document Retrieval
+    User->>Sidebar: Click "Notes" Tab
+    Sidebar->>Store: loadDriveNotes()
+    Store->>NotesRouter: GET /api/notes/drive
+    NotesRouter->>DriveSvc: list_drive_notes_by_document(token)
+    DriveSvc->>Drive: Query folders under "Cloud PDF Reader Notes"
+    Drive-->>DriveSvc: Document folders [<Doc 1>, <Doc 2>]
+    loop For each document folder
+        DriveSvc->>Drive: list_pdf_files(folder_id)
+        Drive-->>DriveSvc: Note PDF files
+    end
+    DriveSvc-->>NotesRouter: Grouped list [{ folder_id, document_name, notes: [...] }]
+    NotesRouter-->>Store: DocumentNotesGroup[]
+    Store-->>Sidebar: Render accordion with document folders & note files
+    User->>Sidebar: Click note file
+    Sidebar->>Store: selectBook(note.id) -> View in PDFReader
+```
+
+---
+
+## 8. Modular ASCII Book Loading & Micro-Icon Component Flow
+
+The page-flipping loading effect runs an 8-frame sequential state loop derived from `frontend/book.txt`, consumed as either an expansive loader (`BookLoader`) or a scalable vector icon (`BookAsciiIcon`).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Frame0_Rest: Mount / Initialize
+
+    state "8-Frame Page Turn Cycle (Speed: 65ms - 160ms)" as FlipCycle {
+        Frame0_Rest: Frame 0 (Flat Open Book)
+        Frame1_Peel: Frame 1 (Right Edge Curl & Lift)
+        Frame2_Arc35: Frame 2 (Page Arcs to 35 deg)
+        Frame3_Steep65: Frame 3 (Page Tilts Near Spine 65 deg)
+        Frame4_Vertical90: Frame 4 (Vertical at Apex 90 deg)
+        Frame5_LeanLeft115: Frame 5 (Crosses Spine to Left 115 deg)
+        Frame6_Landing145: Frame 6 (Landing on Left Stack 145 deg)
+        Frame7_Settle: Frame 7 (Flutter & Surface Contact)
+
+        Frame0_Rest --> Frame1_Peel: Interval Tick (RTL)
+        Frame1_Peel --> Frame2_Arc35
+        Frame2_Arc35 --> Frame3_Steep65
+        Frame3_Steep65 --> Frame4_Vertical90
+        Frame4_Vertical90 --> Frame5_LeanLeft115
+        Frame5_LeanLeft115 --> Frame6_Landing145
+        Frame6_Landing145 --> Frame7_Settle
+        Frame7_Settle --> Frame0_Rest: Loop
+    }
+
+    state "Consumer Presentation Modes" as Consumers {
+        state "BookLoader (Full Loader)" as LoaderView {
+            LoaderDOM: Monospace <pre> with font-scaling
+            GlowFX: Radial Ambient Backdrop Glow
+            StatusFX: Status Title + Subtext + Progress Bar
+        }
+
+        state "BookAsciiIcon (Micro Icon)" as IconView {
+            SVGWrap: SVG viewBox '0 0 410 260'
+            CharText: <text> and <tspan> with letter-spacing
+            InheritColor: fill='currentColor' (Responsive to Tailwind)
+        }
+    }
+
+    FlipCycle --> LoaderView: size in ['xs'..'fullscreen'], text, subtext
+    FlipCycle --> IconView: size in [14..32+], embedded in Buttons / Badges
+```
+
+---
+
+## 9. PDF Reader View Mode & Preference Persistence Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant Toolbar as PDFReader Toolbar
+    participant State as isContinuous State
+    participant Storage as Browser localStorage
+    participant View as Document Viewer (PDFPageItem)
+
+    Note over State,Storage: Initialization on Document Mount
+    State->>Storage: localStorage.getItem('cloudreader_is_continuous')
+    alt No preference stored
+        Storage-->>State: null
+        State->>State: Default to false (Single Page Mode)
+    else Saved preference exists
+        Storage-->>State: "true" or "false"
+        State->>State: Rehydrate saved preference
+    end
+    State->>View: Render single PDFPageItem(currentPage) or virtualized continuous stack
+
+    Note over User,Storage: User Toggles Scroll Mode
+    User->>Toolbar: Click Scroll Mode button
+    Toolbar->>State: handleToggleContinuous()
+    State->>State: Invert isContinuous (false <-> true)
+    State->>Storage: localStorage.setItem('cloudreader_is_continuous', String(next))
+    alt Switched to Continuous (true)
+        State->>View: Re-render virtualized scroll stack
+        State->>View: scrollToPage(currentPage, 'auto')
+    else Switched to Single Page (false)
+        State->>View: Render single PDFPageItem(currentPage)
+        State->>View: container.scrollTop = 0
+    end
+```
+
+
+
+

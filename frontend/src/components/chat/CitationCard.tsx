@@ -30,7 +30,7 @@ export const CitationCard: React.FC<CitationCardProps> = ({
           <span className="truncate">
             {citation.document_name || 'Document'} · Page {citation.page_number}
           </span>
-          <ExternalLink className="w-3 h-3 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
+          <ExternalLink className="w-3 h-3 text-[#fa5d19]/70 shrink-0" />
         </button>
 
         <div className="flex items-center gap-1.5 shrink-0">

@@ -95,6 +95,8 @@ class ADKAgentOrchestrator:
         scope_type: str,
         scope_id: Optional[str] = None,
         db: Optional[Session] = None,
+        access_token: Optional[str] = None,
+        document_name: Optional[str] = None,
     ):
         """
         Retrieves or initializes an ADK session, rehydrating prior PostgreSQL messages if new to cache.
@@ -119,6 +121,8 @@ class ADKAgentOrchestrator:
                     "scope_id": scope_id or "",
                     "session_id": session_id,
                     "last_sources": [],
+                    "access_token": access_token or "",
+                    "document_name": document_name or "",
                 },
             )
 
@@ -145,6 +149,10 @@ class ADKAgentOrchestrator:
         adk_session.state["scope_type"] = scope_type
         adk_session.state["scope_id"] = scope_id or ""
         adk_session.state["last_sources"] = []
+        if access_token:
+            adk_session.state["access_token"] = access_token
+        if document_name:
+            adk_session.state["document_name"] = document_name
 
         return adk_session
 
@@ -154,6 +162,8 @@ class ADKAgentOrchestrator:
         user_message: str,
         user_id: str,
         db: Session,
+        access_token: Optional[str] = None,
+        document_name: Optional[str] = None,
     ) -> Tuple[str, List[SourceCitation]]:
         """
         Orchestrates an agent conversational turn:
@@ -168,6 +178,8 @@ class ADKAgentOrchestrator:
             scope_type=session.scope_type.value,
             scope_id=session.scope_id or "",
             db=db,
+            access_token=access_token,
+            document_name=document_name,
         )
 
         assistant_parts: List[str] = []
@@ -212,6 +224,8 @@ class ADKAgentOrchestrator:
         user_message: str,
         user_id: str,
         db: Session,
+        access_token: Optional[str] = None,
+        document_name: Optional[str] = None,
     ):
         """
         Orchestrates an agent conversational turn with streaming output:
@@ -224,6 +238,8 @@ class ADKAgentOrchestrator:
             scope_type=session.scope_type.value,
             scope_id=session.scope_id or "",
             db=db,
+            access_token=access_token,
+            document_name=document_name,
         )
 
         assistant_parts: List[str] = []

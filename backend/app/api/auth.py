@@ -34,7 +34,8 @@ async def oauth_callback(
         session_token = google_auth_service.create_session_token(
             user=user,
             access_token=access_token,
-            refresh_token=refresh_token
+            refresh_token=refresh_token,
+            expires_in=expires_in,
         )
 
         # Save session in Redis
@@ -55,7 +56,7 @@ async def oauth_callback(
             httponly=True,
             samesite=COOKIE_SAMESITE,
             secure=COOKIE_SECURE,
-            max_age=30 * 24 * 3600
+            max_age=15 * 24 * 3600,
         )
         return res
     except Exception as e:
@@ -94,7 +95,8 @@ async def exchange_token(payload: GoogleTokenRequest, response: Response):
         session_token = google_auth_service.create_session_token(
             user=user,
             access_token=access_token,
-            refresh_token=refresh_token
+            refresh_token=refresh_token,
+            expires_in=expires_in,
         )
 
         # Save session in Redis
@@ -112,7 +114,7 @@ async def exchange_token(payload: GoogleTokenRequest, response: Response):
             httponly=True,
             samesite=COOKIE_SAMESITE,
             secure=COOKIE_SECURE,
-            max_age=30 * 24 * 3600
+            max_age=15 * 24 * 3600,
         )
 
         return {

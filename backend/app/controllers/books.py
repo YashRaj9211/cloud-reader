@@ -10,8 +10,21 @@ from app.models.document import Document
 from app.models.document_processing import DocumentProcessing
 from app.schema.enums import DocumentStatus
 from app.schema.document_processing import DocumentProcessingResponse
-from app.services.google_drive_service import google_drive_service
+from app.services.google_drive_service import google_drive_service, GoogleDriveAuthError
 from app.services.vector_store_service import vector_store_service
+
+
+def handle_controller_error(e: Exception, context_msg: str) -> HTTPException:
+    err_str = str(e)
+    if isinstance(e, GoogleDriveAuthError) or any(keyword in err_str for keyword in ("401", "UNAUTHENTICATED", "Invalid Credentials")):
+        return HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Google session expired. Please sign in again."
+        )
+    return HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=f"{context_msg}: {err_str}"
+    )
 
 
 def empty_progress(page: int = 1) -> BookProgress:
@@ -36,10 +49,16 @@ async def list_books_controller(auth_data: tuple[User, str]) -> LibraryResponse:
     try:
         sync_file_id, sync_data = await google_drive_service.find_or_create_sync_file(token)
         drive_files = await google_drive_service.list_pdf_files(token)
+        notes_folder_ids = await google_drive_service.get_notes_folder_ids(token)
 
         books: List[Book] = []
         for df in drive_files:
             file_id = df.get("id")
+            # Exclude any PDF that belongs to the AI notes folder structure
+            parents = df.get("parents", [])
+            if any(p in notes_folder_ids for p in parents):
+                continue
+
             stats = sync_data.books.get(file_id) or empty_progress()
             size_val = int(df["size"]) if df.get("size") else None
             books.append(Book(
@@ -58,10 +77,7 @@ async def list_books_controller(auth_data: tuple[User, str]) -> LibraryResponse:
             syncFileId=sync_file_id
         )
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load library: {str(e)}"
-        )
+        raise handle_controller_error(e, "Failed to load library")
 
 
 async def get_book_content_controller(
@@ -77,45 +93,36 @@ async def get_book_content_controller(
     from app.services.document_storage_service import document_storage_service
 
     try:
-        drive_file_id = book_id
-        doc_id = None
-        user_id = None
+        # Check if book_id is internal document UUID and local file exists
+        if db and (book_id.count("-") == 4 or len(book_id) == 36):
+            doc = db.query(Document).filter(Document.id == book_id).first()
+            if doc:
+                local_path = document_storage_service.get_document_path(doc.user_id, doc.id)
+                if local_path and local_path.exists():
+                    return Response(
+                        content=local_path.read_bytes(),
+                        media_type="application/pdf",
+                        headers={"Content-Disposition": f'inline; filename="{doc.filename or book_id}.pdf"'}
+                    )
 
-        if db is not None:
-            try:
-                db_user = _get_or_create_db_user(db, schema_user)
-                user_id = db_user.id
-                doc = db.query(Document).filter(
-                    (Document.id == book_id) | (Document.google_drive_file_id == book_id),
-                    Document.user_id == db_user.id
-                ).first()
+        # Fallback to Google Drive download
+        content = await google_drive_service.download_pdf_content(token, book_id)
 
-                if doc:
-                    doc_id = doc.id
-                    drive_file_id = doc.google_drive_file_id or book_id
-
-                    # Check if cached locally in document storage
-                    if document_storage_service.has_pdf(user_id, doc_id):
-                        local_bytes = document_storage_service.read_pdf(user_id, doc_id)
-                        if local_bytes:
-                            return Response(
-                                content=local_bytes,
-                                media_type="application/pdf",
-                                headers={"Content-Disposition": f'inline; filename="{doc.filename or book_id}.pdf"'}
-                            )
-            except Exception as dbe:
-                # Fallback to direct drive download if DB query encounters an issue
-                pass
-
-        # Download from Google Drive using resolved drive file ID
-        content = await google_drive_service.download_pdf_content(token, drive_file_id)
-
-        # Cache locally if document record was found
-        if user_id and doc_id:
-            try:
-                document_storage_service.save_pdf(user_id, doc_id, content)
-            except Exception:
-                pass
+        # Cache file locally if internal document exists
+        if db:
+            doc = db.query(Document).filter(
+                (Document.id == book_id) | (Document.google_drive_file_id == book_id)
+            ).first()
+            if doc:
+                try:
+                    document_storage_service.save_document(
+                        user_id=doc.user_id,
+                        document_id=doc.id,
+                        file_bytes=content,
+                        filename=doc.filename or f"{book_id}.pdf"
+                    )
+                except Exception:
+                    pass
 
         return Response(
             content=content,
@@ -123,10 +130,7 @@ async def get_book_content_controller(
             headers={"Content-Disposition": f'inline; filename="{book_id}.pdf"'}
         )
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to download book content: {str(e)}"
-        )
+        raise handle_controller_error(e, "Failed to download book content")
 
 
 async def upload_book_controller(file: UploadFile, auth_data: tuple[User, str]) -> Book:
@@ -163,10 +167,7 @@ async def upload_book_controller(file: UploadFile, auth_data: tuple[User, str]) 
             lastReadTime=init_progress.lastReadTime
         )
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to upload book: {str(e)}"
-        )
+        raise handle_controller_error(e, "Failed to upload book")
 
 
 async def delete_book_controller(book_id: str, auth_data: tuple[User, str]) -> dict:
@@ -208,10 +209,7 @@ async def delete_book_controller(book_id: str, auth_data: tuple[User, str]) -> d
 
         return {"message": "File deleted successfully", "id": book_id}
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete book: {str(e)}"
-        )
+        raise handle_controller_error(e, "Failed to delete book")
 
 
 async def update_book_progress_controller(book_id: str, progress: BookProgress, auth_data: tuple[User, str]) -> BookProgress:
@@ -225,10 +223,7 @@ async def update_book_progress_controller(book_id: str, progress: BookProgress, 
         await google_drive_service.update_sync_file(token, sync_file_id, sync_data)
         return progress
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update book progress: {str(e)}"
-        )
+        raise handle_controller_error(e, "Failed to update book progress")
 
 
 def _get_or_create_db_user(db: Session, schema_user: User) -> DBUser:
