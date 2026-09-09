@@ -121,6 +121,10 @@ export const MainDashboard: React.FC = () => {
             `cloudreader_last_page_${activeBookId}`,
             String(activeBookPage),
           );
+          localStorage.setItem(
+            `cloudreader_last_time_${activeBookId}`,
+            String(Date.now()),
+          );
         } catch (e) {}
       }
     };

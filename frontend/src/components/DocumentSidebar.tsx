@@ -41,6 +41,8 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
   const {
     books,
     activeBookId,
+    activeBookPage,
+    syncData,
     selectBook,
     uploadBook,
     deleteBook,
@@ -260,7 +262,9 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
             ) : (
               filteredBooks.map((book) => {
                 const isActive = book.id === activeBookId;
-                const currentPage = book.currentPage || 1;
+                const currentPage = isActive 
+                  ? activeBookPage 
+                  : (syncData?.books?.[book.id]?.currentPage || book.currentPage || 1);
                 const totalPages = book.totalPages || 1;
                 const percent = Math.min(
                   100,

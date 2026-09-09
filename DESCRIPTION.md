@@ -83,7 +83,7 @@
 - **Cross-device State Sync & Last Read Page Restore**:
   - Real-time sync of reading progress, zoom settings, and annotations to Google Drive and NeonDB PostgreSQL.
   - **Automatic Resume at Last Read Page**: When opening any PDF document, the reader automatically resumes exactly at the page where it was last closed.
-  - **Multi-Tier Page Recovery**: Resolves last read page from Google Drive `syncData.books[bookId].currentPage`, backend document metadata, and synchronous client-side `localStorage` fallback (`cloudreader_last_page_{bookId}`).
+  - **Multi-Tier Timestamp-Aware Page Recovery**: Resolves last read page dynamically by comparing timestamps across Google Drive `syncData.books[bookId].currentPage`, backend document metadata, and synchronous client-side `localStorage` fallback (`cloudreader_last_page_{bookId}` and `cloudreader_last_time_{bookId}`), ensuring the absolute most recent page is restored regardless of network debounce drops or cross-device discrepancies.
   - **Programmatic Scroll-Lock on Initial Load**: In continuous scroll mode, an initial layout effect detects document completion, suppresses the scroll-spy listener to prevent resetting the page to 1, and performs an instant (`behavior: 'auto'`) scroll jump to the target page container or height-preserving spacer div.
   - **Zero-Loss Page Persistence**: Current reading progress is saved synchronously to `localStorage` on page change, upon switching documents, and via window `beforeunload` handlers before debounced cloud sync triggers.
 

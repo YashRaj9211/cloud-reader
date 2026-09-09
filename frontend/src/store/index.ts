@@ -407,6 +407,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (prevBookId && prevPage) {
       try {
         localStorage.setItem(`cloudreader_last_page_${prevBookId}`, String(prevPage));
+        localStorage.setItem(`cloudreader_last_time_${prevBookId}`, String(Date.now()));
       } catch (e) { }
     }
 
@@ -421,26 +422,34 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const bytes = await fetchBookBytes(bookId);
 
-      // Determine last read page with multi-tier fallback:
-      // 1. syncData.books[bookId].currentPage
-      // 2. books array currentPage (from backend Drive sync)
-      // 3. localStorage last saved page
-      // 4. default: 1
+      // Determine last read page with multi-tier fallback, respecting timestamps:
       const cached = get().syncData.books[bookId];
       const bookObj = get().books.find((b) => b.id === bookId);
       const localSaved = parseInt(
         localStorage.getItem(`cloudreader_last_page_${bookId}`) || '0',
         10
       );
+      const localSavedTime = parseInt(
+        localStorage.getItem(`cloudreader_last_time_${bookId}`) || '0',
+        10
+      );
 
-      const page =
-        cached?.currentPage && cached.currentPage > 0
-          ? cached.currentPage
-          : bookObj?.currentPage && bookObj.currentPage > 0
-            ? bookObj.currentPage
-            : localSaved > 0
-              ? localSaved
-              : 1;
+      const cachedTime = cached?.lastReadTime ? new Date(cached.lastReadTime).getTime() : 0;
+      const bookObjTime = bookObj?.lastReadTime ? new Date(bookObj.lastReadTime).getTime() : 0;
+
+      let page = 1;
+      
+      const candidates = [
+        { page: cached?.currentPage || 0, time: cachedTime },
+        { page: bookObj?.currentPage || 0, time: bookObjTime },
+        { page: localSaved, time: localSavedTime }
+      ].filter(c => c.page > 0);
+
+      if (candidates.length > 0) {
+        // Sort descending by time to pick the most recently saved page
+        candidates.sort((a, b) => b.time - a.time);
+        page = candidates[0].page;
+      }
 
       set({
         activeBookBytes: bytes,
@@ -463,6 +472,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Synchronously record last read page so immediate tab closing/switching retains it
       try {
         localStorage.setItem(`cloudreader_last_page_${activeBookId}`, String(page));
+        localStorage.setItem(`cloudreader_last_time_${activeBookId}`, String(Date.now()));
       } catch (e) { }
 
       updateBookStats(activeBookId, (prev) => ({
