@@ -49,6 +49,7 @@ export const MainDashboard: React.FC = () => {
     updateBookStats,
     indexingStatus,
     startIndexing,
+    pollIndexingStatus,
     activeMarkdown,
     loadingMarkdown,
     loadBookMarkdown,
@@ -56,6 +57,10 @@ export const MainDashboard: React.FC = () => {
   } = useAppStore();
 
   const currentBook = books.find((b) => b.id === activeBookId);
+  const shortcutLabel =
+    typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+      ? "⌘K"
+      : "Ctrl K";
   const activeStats = activeBookId ? syncData.books[activeBookId] : null;
 
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
@@ -100,7 +105,11 @@ export const MainDashboard: React.FC = () => {
     }));
   }, [activeStats?.textBoxes]);
 
-  // When viewMode switches to markdown or split, load markdown if not loaded yet
+  // When viewMode switches to markdown or split, load markdown if not loaded yet.
+  // Re-runs when the active book finishes indexing so the view fills in by itself.
+  const activeIndexState = activeBookId
+    ? indexingStatus[activeBookId]?.status
+    : undefined;
   useEffect(() => {
     if (
       (viewMode === "markdown" || viewMode === "split") &&
@@ -109,7 +118,7 @@ export const MainDashboard: React.FC = () => {
     ) {
       loadBookMarkdown(activeBookId);
     }
-  }, [viewMode, activeBookId, activeMarkdown, loadBookMarkdown]);
+  }, [viewMode, activeBookId, activeMarkdown, loadBookMarkdown, activeIndexState]);
 
   // Persist current reading progress to localStorage before user closes tab/window
   useEffect(() => {
@@ -186,7 +195,7 @@ export const MainDashboard: React.FC = () => {
 
             {/* Document Title Pill */}
             {currentBook && (
-              <div className="flex items-center gap-1.5 bg-stone-200/50 dark:bg-stone-800/60 rounded-full px-3 py-1 text-xs text-stone-700 dark:text-stone-300 max-w-[140px] sm:max-w-xs md:max-w-sm truncate">
+              <div className="hidden min-[420px]:flex items-center gap-1.5 bg-stone-200/50 dark:bg-stone-800/60 rounded-full px-3 py-1 text-xs text-stone-700 dark:text-stone-300 max-w-[140px] sm:max-w-xs md:max-w-sm min-w-0">
                 <span className="font-medium truncate max-w-[100px] sm:max-w-[150px] md:max-w-[200px]">
                   {currentBook.name}
                 </span>
@@ -218,18 +227,22 @@ export const MainDashboard: React.FC = () => {
             {/* Global Semantic Search Trigger Icon */}
             <button
               onClick={() => setCommandPaletteOpen(true)}
-              className="p-2 rounded-full w-52 dark:bg-stone-800/50 text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/80 hover:text-stone-900 dark:hover:text-white transition-all cursor-pointer flex items-center gap-1.5"
-              title="Search vector chunks & files (⌘K)"
+              className="p-2 rounded-full lg:w-52 bg-stone-200/40 dark:bg-stone-800/50 text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/80 hover:text-stone-900 dark:hover:text-white transition-all cursor-pointer flex items-center gap-1.5"
+              title={`Search vector chunks & files (${shortcutLabel})`}
+              aria-label="Search"
             >
-              <Search size={16} />
-              <kbd className="hidden md:inline text-[10px] font-mono bg-stone-200/80 dark:bg-stone-800 px-1.5 py-0.5 rounded text-stone-500 dark:text-stone-400">
-                ⌘K
+              <Search size={16} className="shrink-0" />
+              <span className="hidden lg:inline text-xs text-stone-500 dark:text-stone-400 flex-1 text-left">
+                Search…
+              </span>
+              <kbd className="hidden lg:inline text-[10px] font-mono bg-stone-200/80 dark:bg-stone-800 px-1.5 py-0.5 rounded text-stone-500 dark:text-stone-400">
+                {shortcutLabel}
               </kbd>
             </button>
 
             {/* View Mode Segmented Icon Switcher */}
             {activeBookId && (
-              <div className="p-1 flex items-center bg-stone-200/50 dark:bg-stone-800/60 p-0.5 rounded-full text-xs">
+              <div className="flex items-center bg-stone-200/50 dark:bg-stone-800/60 p-0.5 rounded-full text-xs">
                 <button
                   onClick={() => setViewMode("pdf")}
                   className={`px-2 py-1 rounded-full text-xs transition-all font-medium ${
@@ -269,7 +282,8 @@ export const MainDashboard: React.FC = () => {
             {/* Notes toggle icon button */}
             <button
               onClick={() => setAnnotationsOpen(!annotationsOpen)}
-              className={`p-2 rounded-full transition-all ${
+              disabled={!activeBookId}
+              className={`p-2 rounded-full transition-all disabled:opacity-30 disabled:pointer-events-none ${
                 annotationsOpen
                   ? "bg-[#fa5d19]/15 text-[#fa5d19]"
                   : "text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/80"
@@ -287,10 +301,12 @@ export const MainDashboard: React.FC = () => {
               const isProcessing = activeStatus?.status === "PROCESSING";
               const isIndexed = activeStatus?.status === "INDEXED";
               const isFailed = activeStatus?.status === "FAILED";
+              // Status not fetched yet (or the check errored): unknown, NOT "unindexed"
+              const isChecking = Boolean(activeBookId && !activeStatus);
               const isUnindexed = Boolean(
                 activeBookId &&
-                (!activeStatus ||
-                  activeStatus.status === ("NOT_INDEXED" as any) ||
+                activeStatus &&
+                (activeStatus.status === ("NOT_INDEXED" as any) ||
                   activeStatus.status === "UPLOADED" ||
                   (!isProcessing && !isIndexed && !isFailed)),
               );
@@ -328,6 +344,20 @@ export const MainDashboard: React.FC = () => {
                   );
                   stageLabel = `Indexing ${activeStatus.processed_chunks}/${activeStatus.total_chunks}`;
                 }
+              }
+
+              // State 0: Index status still unknown -> don't offer indexing yet
+              if (isChecking) {
+                return (
+                  <button
+                    onClick={() => activeBookId && pollIndexingStatus(activeBookId)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-stone-100 dark:bg-stone-800 text-stone-500 border border-stone-200 dark:border-stone-700 cursor-pointer"
+                    title="Checking index status… click to retry"
+                  >
+                    <RefreshCw size={13} className="animate-spin shrink-0" />
+                    <span>Checking index…</span>
+                  </button>
+                );
               }
 
               // State 1: Document is not indexed -> Show text to index it
@@ -372,7 +402,7 @@ export const MainDashboard: React.FC = () => {
               if (isFailed) {
                 return (
                   <button
-                    onClick={() => activeBookId && startIndexing(activeBookId)}
+                    onClick={() => activeBookId && startIndexing(activeBookId, true)}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 border border-rose-500/30 transition-all cursor-pointer"
                     title={`Indexing failed: ${activeStatus?.error_message || "Unknown error"}. Click to retry.`}
                   >
@@ -479,14 +509,14 @@ export const MainDashboard: React.FC = () => {
           )}
 
           {activeBookBytes ? (
-            <div className="w-full h-full flex overflow-hidden">
+            <div className="w-full h-full flex flex-col md:flex-row overflow-hidden">
               {/* PDF Viewer Portion */}
               <div
-                className={`h-full overflow-hidden ${
+                className={`overflow-hidden ${
                   viewMode === "pdf"
-                    ? "w-full"
+                    ? "w-full h-full"
                     : viewMode === "split"
-                      ? "w-1/2 border-r border-stone-200 dark:border-stone-800"
+                      ? "w-full h-1/2 md:h-full md:w-1/2 border-b md:border-b-0 md:border-r border-stone-200 dark:border-stone-800"
                       : "hidden"
                 }`}
               >
@@ -631,11 +661,11 @@ export const MainDashboard: React.FC = () => {
 
               {/* Markdown Portion */}
               <div
-                className={`h-full ${
+                className={`min-h-0 ${
                   viewMode === "markdown"
-                    ? "w-full"
+                    ? "w-full h-full"
                     : viewMode === "split"
-                      ? "w-1/2"
+                      ? "w-full h-1/2 md:h-full md:w-1/2"
                       : "hidden"
                 }`}
               >
@@ -648,6 +678,22 @@ export const MainDashboard: React.FC = () => {
                   }
                 />
               </div>
+            </div>
+          ) : activeBookId && bookError && !loadingBookData ? (
+            /* Download failed: the banner above offers Retry */
+            <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center">
+              <div className="p-4 rounded-2xl bg-red-500/10 text-red-500 mb-4">
+                <AlertCircle size={32} />
+              </div>
+              <h3 className="text-sm font-semibold text-stone-800 dark:text-stone-200 mb-1">
+                Couldn't open{" "}
+                {currentBook?.name
+                  ? currentBook.name.replace(/\.[^/.]+$/, "")
+                  : "this document"}
+              </h3>
+              <p className="text-xs text-stone-500 max-w-sm">
+                Use Retry above, or pick another document from your library.
+              </p>
             </div>
           ) : activeBookId ? (
             /* Document is selected and downloading */

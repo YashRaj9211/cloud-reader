@@ -2,6 +2,13 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* In-between stone shades used by the sidebar (not part of Tailwind's default scale).
+   Without these, dark-mode menus rendered with a transparent background. */
+@theme {
+  --color-stone-750: oklch(32.1% 0.0085 51);
+  --color-stone-850: oklch(24.2% 0.0065 45);
+}
+
 @layer base {
   :root {
     /* ── DESIGN.md Firecrawl Heat Palette Tokens ── */

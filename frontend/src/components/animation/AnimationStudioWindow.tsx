@@ -452,9 +452,10 @@ ${cleanCode}
                   </p>
                   <p className="text-[10px]" style={{ color: NOC.soft }}>
                     Grounded on {groundedPageDisplay}
-                    {books.find((b) => b.id === activeBookId)?.title
-                      ? ` · ${books.find((b) => b.id === activeBookId)!.title}`
-                      : ''}
+                    {(() => {
+                      const bookName = books.find((b) => b.id === activeBookId)?.name;
+                      return bookName ? ` · ${bookName.replace(/\.pdf$/i, '')}` : '';
+                    })()}
                   </p>
                 </div>
               </div>

@@ -145,7 +145,7 @@ export interface AppState {
   indexingStatus: Record<string, DocumentProcessingResponse>;
   pollingTimers: Record<string, number>;
   loadAllIndexingStatuses: () => Promise<void>;
-  startIndexing: (bookId: string) => Promise<void>;
+  startIndexing: (bookId: string, force?: boolean) => Promise<void>;
   unindexBook: (bookId: string) => Promise<void>;
   pollIndexingStatus: (bookId: string) => Promise<void>;
   stopIndexingPoll: (bookId: string) => void;
@@ -183,16 +183,37 @@ export interface AppState {
   setSearchQuery: (query: string) => void;
 }
 
+/**
+ * Map any document identifier to the library's book id (the Google Drive file id).
+ * Chat citations and vector-search hits carry the backend's internal Document UUID;
+ * the bulk index-status map is keyed by both ids, which lets us translate.
+ */
+export function resolveLibraryBookId(
+  id: string,
+  state: Pick<AppState, 'books' | 'indexingStatus'>
+): string {
+  if (!id || state.books.some((b) => b.id === id)) return id;
+  for (const [key, st] of Object.entries(state.indexingStatus)) {
+    if (key !== id && st?.document_id === id && state.books.some((b) => b.id === key)) {
+      return key;
+    }
+  }
+  return id;
+}
+
 // Re-entrancy guard for auth initialization
 let isAuthInitializing = false;
-let saveDebounceTimer: any = null;
+const saveDebounceTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 
 // Global auth expired listener
 if (typeof window !== 'undefined') {
   window.addEventListener('cloud_pdf:auth_expired', () => {
+    Object.values(useAppStore.getState().pollingTimers).forEach((id) => window.clearInterval(id));
     useAppStore.setState({
       user: null,
       needsAuth: true,
+      loadingInit: false,
+      pollingTimers: {},
       authError: 'Your Google session expired. Please sign in again.',
     });
   });
@@ -233,8 +254,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (authStatus.authenticated && authStatus.user) {
         set({ user: authStatus.user, needsAuth: false });
         // Auto-load library, indexing statuses, folders, notes & chat sessions on successful auth
-        get().loadLibrary();
-        get().loadAllIndexingStatuses();
+        get().loadLibrary(); // also loads bulk indexing statuses
         get().loadFolders();
         get().loadDriveNotes();
         get().loadChatSessions();
@@ -267,9 +287,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       console.error('Logout error:', err);
     } finally {
-      // Clear timers
+      // Clear timers (index polling + pending annotation saves)
       const { pollingTimers } = get();
       Object.values(pollingTimers).forEach((id) => window.clearInterval(id as any));
+      Object.keys(saveDebounceTimers).forEach((id) => {
+        clearTimeout(saveDebounceTimers[id]);
+        delete saveDebounceTimers[id];
+      });
 
       set({
         user: null,
@@ -277,11 +301,23 @@ export const useAppStore = create<AppState>((set, get) => ({
         books: [],
         activeBookId: null,
         activeBookBytes: null,
+        activeMarkdown: null,
+        syncData: { books: {} },
+        syncFileId: null,
+        indexingStatus: {},
         chatSessions: [],
         activeSession: null,
         activeSessionId: null,
+        chatScope: { type: 'ALL', id: null },
         folders: [],
+        driveNotes: [],
+        globalNotes: [],
+        searchResults: [],
+        searchQuery: '',
         pollingTimers: {},
+        chatOpen: false,
+        activeAnimation: null,
+        animationStudioOpen: false,
       });
     }
   },
@@ -402,8 +438,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  selectBook: async (bookId: string) => {
-    if (get().activeBookId === bookId && get().activeBookBytes) {
+  selectBook: async (requestedId: string) => {
+    const bookId = resolveLibraryBookId(requestedId, get());
+    if (get().activeBookId === bookId && (get().activeBookBytes || get().loadingBookData)) {
       return;
     }
 
@@ -427,6 +464,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     try {
       const bytes = await fetchBookBytes(bookId);
+      // User switched to another book while this one was downloading: drop it
+      if (get().activeBookId !== bookId) return;
 
       // Determine last read page with multi-tier fallback, respecting timestamps:
       const cached = get().syncData.books[bookId];
@@ -465,14 +504,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Also auto-poll if book is currently in PROCESSING state
       get().pollIndexingStatus(bookId);
     } catch (err) {
+      if (get().activeBookId !== bookId) return;
       set({ bookError: `Failed to download file: ${getApiErrorMessage(err)}` });
     } finally {
-      set({ loadingBookData: false });
+      if (get().activeBookId === bookId) set({ loadingBookData: false });
     }
   },
 
   changePage: (page: number) => {
     const { activeBookId, updateBookStats } = get();
+    if (!Number.isFinite(page) || page < 1 || page === get().activeBookPage) return;
     set({ activeBookPage: page });
     if (activeBookId) {
       // Synchronously record last read page so immediate tab closing/switching retains it
@@ -519,16 +560,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ loadingLibrary: true });
     try {
       await apiDeleteBookFile(bookId);
-      const nextSync = { ...get().syncData };
-      delete nextSync.books[bookId];
+      // A pending debounced save would PATCH the deleted book back into the sync file
+      if (saveDebounceTimers[bookId]) {
+        clearTimeout(saveDebounceTimers[bookId]);
+        delete saveDebounceTimers[bookId];
+      }
+      get().stopIndexingPoll(bookId);
 
-      set((state) => ({
-        books: state.books.filter((b) => b.id !== bookId),
-        syncData: nextSync,
-        activeBookId: state.activeBookId === bookId ? null : state.activeBookId,
-        activeBookBytes:
-          state.activeBookId === bookId ? null : state.activeBookBytes,
-      }));
+      set((state) => {
+        const { [bookId]: _removed, ...remainingBooks } = state.syncData.books;
+        const { [bookId]: _status, ...remainingStatus } = state.indexingStatus;
+        const wasActive = state.activeBookId === bookId;
+        return {
+          books: state.books.filter((b) => b.id !== bookId),
+          syncData: { ...state.syncData, books: remainingBooks },
+          indexingStatus: remainingStatus,
+          activeBookId: wasActive ? null : state.activeBookId,
+          activeBookBytes: wasActive ? null : state.activeBookBytes,
+          activeMarkdown: wasActive ? null : state.activeMarkdown,
+          activeBookPage: wasActive ? 1 : state.activeBookPage,
+        };
+      });
     } catch (err) {
       set({ bookError: `Delete failed: ${getApiErrorMessage(err)}` });
     } finally {
@@ -548,12 +600,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
     set({ syncData: updatedSyncData });
 
-    // Debounce network sync so continuous scrolling does not storm the backend or trigger rerender cascades
-    if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
-    saveDebounceTimer = setTimeout(async () => {
+    // Debounce network sync per book so continuous scrolling does not storm the backend.
+    // Per-book timers: switching books within the debounce window must not drop the
+    // previous book's pending save. Always send the latest state at fire time.
+    if (saveDebounceTimers[bookId]) clearTimeout(saveDebounceTimers[bookId]);
+    saveDebounceTimers[bookId] = setTimeout(async () => {
+      delete saveDebounceTimers[bookId];
+      const latest = get().syncData.books[bookId];
+      if (!latest) return;
       set({ isSaving: true });
       try {
-        await updateBookProgress(bookId, next);
+        await updateBookProgress(bookId, latest);
       } catch (err) {
         console.error('Annotation sync failed:', err);
       } finally {
@@ -566,10 +623,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ loadingMarkdown: true });
     try {
       const res = await fetchBookMarkdown(bookId);
-      set({ activeMarkdown: res.markdown });
+      if (get().activeBookId === bookId) set({ activeMarkdown: res.markdown });
     } catch (err) {
       console.error('Failed to load markdown for book:', err);
-      set({ activeMarkdown: null });
+      if (get().activeBookId === bookId) set({ activeMarkdown: null });
     } finally {
       set({ loadingMarkdown: false });
     }
@@ -688,7 +745,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  startIndexing: async (bookId: string) => {
+  startIndexing: async (bookId: string, force = false) => {
+    // Client-side guard: never re-index a book that is already indexed / in progress
+    const existing = get().indexingStatus[bookId]?.status;
+    if (!force && (existing === 'INDEXED' || existing === 'PROCESSING')) {
+      return;
+    }
     try {
       // Optimistic status update
       set((state) => ({
@@ -705,7 +767,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         },
       }));
 
-      await triggerBookIndex(bookId);
+      // Server returns already_indexed / already_processing without re-running;
+      // polling then refreshes the real status either way.
+      await triggerBookIndex(bookId, force);
       get().pollIndexingStatus(bookId);
     } catch (err) {
       alert(`Could not start indexing: ${getApiErrorMessage(err)}`);
@@ -769,29 +833,41 @@ export const useAppStore = create<AppState>((set, get) => ({
           get().stopIndexingPoll(bookId);
         }
       } catch (err) {
-        // If 404 or not indexed yet, set explicit UNINDEXED status
-        set((state) => ({
-          indexingStatus: {
-            ...state.indexingStatus,
-            [bookId]: {
-              id: bookId,
-              document_id: bookId,
-              status: 'NOT_INDEXED' as any,
-              total_pages: 0,
-              total_chunks: 0,
-              processed_chunks: 0,
+        const httpStatus = (err as any)?.response?.status;
+        if (httpStatus === 404) {
+          // Document unknown to the backend: genuinely not indexed
+          set((state) => ({
+            indexingStatus: {
+              ...state.indexingStatus,
+              [bookId]: {
+                id: bookId,
+                document_id: bookId,
+                status: 'NOT_INDEXED' as any,
+                total_pages: 0,
+                total_chunks: 0,
+                processed_chunks: 0,
+              },
             },
-          },
-        }));
-        get().stopIndexingPoll(bookId);
+          }));
+          get().stopIndexingPoll(bookId);
+        } else if (!get().indexingStatus[bookId]) {
+          // Transient error (network/401/5xx) with no known status: leave undefined
+          // ("unknown") rather than claiming NOT_INDEXED; keep previous status otherwise.
+          get().stopIndexingPoll(bookId);
+        }
+        // Otherwise keep the previous status; an active poll will retry.
       }
     };
 
     // Initial check
     await check();
 
+    // Another poll for this book may have started while we awaited; clear it so
+    // only one interval exists (an overwritten id used to leak and poll forever).
+    get().stopIndexingPoll(bookId);
+
     const currentStatus = get().indexingStatus[bookId];
-    if (currentStatus?.status === 'PROCESSING') {
+    if (currentStatus?.status === 'PROCESSING' && get().user) {
       const intervalId = window.setInterval(check, 2500);
       set((state) => ({
         pollingTimers: {
@@ -868,12 +944,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ activeSessionId: sessionId, chatLoading: true, chatError: null });
     try {
       const session = await fetchChatSession(sessionId);
+      // Ignore a slow response for a session the user already switched away from
+      if (get().activeSessionId !== sessionId) return;
       set({
         activeSession: session,
         chatScope: { type: session.scope_type, id: session.scope_id },
       });
     } catch (err) {
-      set({ chatError: getApiErrorMessage(err) });
+      if (get().activeSessionId === sessionId) set({ chatError: getApiErrorMessage(err) });
     } finally {
       set({ chatLoading: false });
     }
@@ -923,11 +1001,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   sendMessage: async (content: string) => {
     const { activeSessionId, activeBookId, createSession } = get();
     let sessionId = activeSessionId;
+    if (get().chatLoading) return;
 
     // If no active session, automatically create one scoped to current document or ALL
     if (!sessionId) {
+      const trimmed = content.trim().replace(/\s+/g, ' ');
       const newSession = await createSession(
-        content.slice(0, 30) + '...',
+        trimmed.length > 30 ? `${trimmed.slice(0, 30)}…` : trimmed,
         activeBookId ? 'DOCUMENT' : 'ALL',
         activeBookId
       );
@@ -957,7 +1037,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
 
     set((state) => {
-      if (!state.activeSession) return state;
+      if (!state.activeSession || state.activeSession.id !== sessionId) return state;
       return {
         activeSession: {
           ...state.activeSession,
@@ -971,7 +1051,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       for await (const payload of stream) {
         if (payload.chunk) {
           set((state) => {
-            if (!state.activeSession) return state;
+            if (!state.activeSession || state.activeSession.id !== sessionId) return state;
             const msgs = state.activeSession.messages || [];
             const updatedMsgs = msgs.map((m) =>
               m.id === tempAssistantMsgId ? { ...m, content: m.content + payload.chunk, status: undefined } : m
@@ -985,7 +1065,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           });
         } else if (payload.thought) {
           set((state) => {
-            if (!state.activeSession) return state;
+            if (!state.activeSession || state.activeSession.id !== sessionId) return state;
             const msgs = state.activeSession.messages || [];
             const updatedMsgs = msgs.map((m) =>
               m.id === tempAssistantMsgId ? { ...m, thought: (m.thought || '') + payload.thought } : m
@@ -999,7 +1079,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           });
         } else if (payload.status) {
           set((state) => {
-            if (!state.activeSession) return state;
+            if (!state.activeSession || state.activeSession.id !== sessionId) return state;
             const msgs = state.activeSession.messages || [];
             const updatedMsgs = msgs.map((m) =>
               m.id === tempAssistantMsgId ? { ...m, status: payload.status } : m
@@ -1014,7 +1094,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         } else if (payload.assistant_message) {
           // Final payload - preserve accumulated thought if present
           set((state) => {
-            if (!state.activeSession) return state;
+            if (!state.activeSession || state.activeSession.id !== sessionId) return state;
             const msgs = state.activeSession.messages || [];
             const tempAssistant = msgs.find((m) => m.id === tempAssistantMsgId);
             const filtered = msgs.filter(
@@ -1044,7 +1124,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       }
     } catch (err) {
-      set({ chatError: getApiErrorMessage(err) });
+      set((state) => {
+        const next: Partial<AppState> = { chatError: getApiErrorMessage(err) };
+        if (state.activeSession && state.activeSession.id === sessionId) {
+          // Remove the empty assistant placeholder so no blank bubble is left behind
+          next.activeSession = {
+            ...state.activeSession,
+            messages: (state.activeSession.messages || []).filter(
+              (m) => !(m.id === tempAssistantMsgId && !m.content)
+            ),
+          };
+        }
+        return next;
+      });
     } finally {
       set({ chatLoading: false });
     }

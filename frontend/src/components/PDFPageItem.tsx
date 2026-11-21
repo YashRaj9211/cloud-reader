@@ -366,21 +366,23 @@ function PDFPageItemInner({
       const dpr = computeAdaptiveDPR(displayScale, zoom, cssW, cssH);
       const renderVp = page.getViewport({ scale: displayScale * dpr });
 
-      const canvas = canvasRef.current;
-      if (!canvas || isCancelled) return;
+      if (!canvasRef.current || isCancelled) return;
 
-      // Only resize canvas if dimensions actually changed (avoid expensive realloc)
       const newW = Math.floor(renderVp.width);
       const newH = Math.floor(renderVp.height);
-      if (canvas.width !== newW) canvas.width = newW;
-      if (canvas.height !== newH) canvas.height = newH;
 
       if (inkCanvasRef.current) {
         if (inkCanvasRef.current.width !== cssW) inkCanvasRef.current.width = cssW;
         if (inkCanvasRef.current.height !== cssH) inkCanvasRef.current.height = cssH;
       }
 
-      const ctx = canvas.getContext('2d');
+      // Render into an offscreen canvas and blit when done. Resizing the visible
+      // canvas up-front clears it, which made pages flash blank on every zoom /
+      // resize / DPR change until the new render finished.
+      const offscreen = document.createElement('canvas');
+      offscreen.width = newW;
+      offscreen.height = newH;
+      const ctx = offscreen.getContext('2d');
       if (!ctx || isCancelled) return;
 
       // High quality smoothing for clear graphics and text
@@ -399,6 +401,16 @@ function PDFPageItemInner({
       task.promise.then(() => {
         if (!isCancelled) {
           activeRenderTasks.delete(renderTaskKey);
+          const canvas = canvasRef.current;
+          if (canvas) {
+            if (canvas.width !== newW) canvas.width = newW;
+            if (canvas.height !== newH) canvas.height = newH;
+            const visibleCtx = canvas.getContext('2d');
+            visibleCtx?.clearRect(0, 0, newW, newH);
+            visibleCtx?.drawImage(offscreen, 0, 0);
+          }
+          offscreen.width = 0;
+          offscreen.height = 0;
           hasEverRendered.current = true;
           setRendered(true);
           const newSize = { w: cssW, h: cssH };

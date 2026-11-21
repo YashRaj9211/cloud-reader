@@ -91,7 +91,9 @@ export const ChatDrawer: React.FC = () => {
   };
 
   const handleJumpToPage = async (pageNumber: number, documentId?: string) => {
-    if (documentId && documentId !== activeBookId) {
+    // selectBook maps internal document UUIDs to the library (Drive) id and
+    // no-ops when that book is already open
+    if (documentId) {
       await selectBook(documentId);
     }
     changePage(pageNumber);

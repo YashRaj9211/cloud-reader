@@ -77,8 +77,21 @@ apiClient.interceptors.response.use(
 // Helper for extracting clean error message
 export function getApiErrorMessage(error: unknown): string {
   if (axios.isAxiosError(error)) {
-    const data = error.response?.data;
-    if (typeof data === 'string') return data;
+    let data: any = error.response?.data;
+    // Binary requests (responseType: 'arraybuffer') return the JSON error body as bytes
+    if (data instanceof ArrayBuffer) {
+      try {
+        const text = new TextDecoder().decode(data);
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = text;
+        }
+      } catch {
+        data = undefined;
+      }
+    }
+    if (typeof data === 'string' && data.trim()) return data;
     if (data?.detail) {
       return typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
     }
@@ -254,10 +267,13 @@ export async function updateBookProgress(
 // ── Indexing & Markdown API ──────────────────────────────────────────────────
 
 export async function triggerBookIndex(
-  bookId: string
+  bookId: string,
+  force = false
 ): Promise<{ status: string; document_id: string; message: string }> {
   const { data } = await apiClient.post<{ status: string; document_id: string; message: string }>(
-    `/api/books/${bookId}/index`
+    `/api/books/${bookId}/index`,
+    null,
+    force ? { params: { force: true } } : undefined
   );
   return data;
 }
@@ -343,7 +359,18 @@ export async function* sendChatMessageStream(
     body: JSON.stringify({ message }),
   });
 
-  if (!res.ok) throw new Error(`Chat request failed: ${res.statusText}`);
+  if (!res.ok) {
+    if (res.status === 401) {
+      setStoredSessionToken(null);
+      window.dispatchEvent(new CustomEvent('cloud_pdf:auth_expired'));
+    }
+    let detail = res.statusText;
+    try {
+      const body = await res.json();
+      if (body?.detail) detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+    } catch { /* non-JSON error body */ }
+    throw new Error(`Chat request failed (${res.status})${detail ? `: ${detail}` : ''}`);
+  }
   if (!res.body) throw new Error('No readable stream');
 
   const reader = res.body.getReader();
@@ -358,7 +385,8 @@ export async function* sendChatMessageStream(
     const lines = buffer.split('\n');
     buffer = lines.pop() || '';
 
-    for (const line of lines) {
+    for (const rawLine of lines) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
       if (line.startsWith('data: ')) {
         const dataStr = line.slice(6);
         if (!dataStr) continue;

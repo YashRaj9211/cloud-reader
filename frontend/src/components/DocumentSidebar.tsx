@@ -403,9 +403,10 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                                 </button>
                               ) : (
                                 <button
+                                  disabled={status === "PROCESSING"}
                                   onClick={() => {
                                     setOpenMenuBookId(null);
-                                    startIndexing(book.id);
+                                    startIndexing(book.id, status === "FAILED");
                                   }}
                                   className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200 transition-colors"
                                 >

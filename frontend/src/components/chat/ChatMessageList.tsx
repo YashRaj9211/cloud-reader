@@ -8,7 +8,7 @@ import AnimationPlayer from '../AnimationPlayer';
 import P5Renderer from '../P5Renderer';
 import { useAppStore } from '../../store';
 
-const API_BASE = import.meta.env.VITE_API_URL ?? 'http://localhost:4001';
+const API_BASE = import.meta.env.VITE_API_URL || '';
 
 function downloadPdfBase64(base64Data: string, filename: string) {
   try {

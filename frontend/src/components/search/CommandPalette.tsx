@@ -9,7 +9,7 @@ import {
   ArrowRight,
   X,
 } from 'lucide-react';
-import { useAppStore } from '../../store';
+import { useAppStore, resolveLibraryBookId } from '../../store';
 import { Badge } from '../ui/Badge';
 import { Spinner } from '../ui/Spinner';
 
@@ -24,6 +24,7 @@ export const CommandPalette: React.FC = () => {
     searchResults,
     isSearching,
     clearSearchResults,
+    indexingStatus,
   } = useAppStore();
 
   const [query, setQuery] = useState('');
@@ -70,7 +71,12 @@ export const CommandPalette: React.FC = () => {
 
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-50 flex items-start justify-center pt-20 sm:pt-28 px-4 bg-stone-900/60 backdrop-blur-sm">
+      <div
+        className="fixed inset-0 z-50 flex items-start justify-center pt-20 sm:pt-28 px-4 bg-stone-900/60 backdrop-blur-sm"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) setCommandPaletteOpen(false);
+        }}
+      >
         <motion.div
           initial={{ opacity: 0, scale: 0.96, y: -10 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -148,18 +154,21 @@ export const CommandPalette: React.FC = () => {
                   </div>
                 ) : (
                   searchResults.map((res) => {
-                    const docBook = books.find(
-                      (b) => b.id === res.metadata.document_id
-                    );
+                    const libraryId = resolveLibraryBookId(res.metadata.document_id, {
+                      books,
+                      indexingStatus,
+                    });
+                    const docBook = books.find((b) => b.id === libraryId);
                     const similarityScore = res.distance != null ? Math.round((1 - res.distance) * 100) : null;
 
                     return (
                       <div
                         key={res.id}
                         onClick={() => {
-                          selectBook(res.metadata.document_id);
-                          changePage(res.metadata.page_number);
                           setCommandPaletteOpen(false);
+                          selectBook(libraryId).then(() =>
+                            changePage(res.metadata.page_number)
+                          );
                         }}
                         className="p-3 rounded-xl border border-stone-200/70 dark:border-stone-800 hover:border-[#fa5d19] dark:hover:border-[#fa5d19] hover:bg-stone-50 dark:hover:bg-stone-800/50 cursor-pointer transition-all group"
                       >

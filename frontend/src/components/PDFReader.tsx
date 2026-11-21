@@ -95,6 +95,7 @@ export default function PDFReader({
   const [pdf, setPdf] = useState<any>(null);
   const [totalPages, setTotalPages] = useState<number>(1);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 800
   );
@@ -144,6 +145,10 @@ export default function PDFReader({
   useEffect(() => {
     if (!pdfData || pdfData.byteLength === 0) return;
     setLoading(true);
+    setLoadError(null);
+    // Drop the previous document so no page renders against it once it is destroyed
+    setPdf(null);
+    setSelectedNote(null);
     // Reset height cache on new document
     pageSizeCache.current.clear();
 
@@ -176,6 +181,7 @@ export default function PDFReader({
       (err) => {
         if (!isCancelled) {
           console.error('PDF load error:', err);
+          setLoadError(err?.message || 'This file could not be opened as a PDF.');
           setLoading(false);
         }
       }
@@ -221,6 +227,12 @@ export default function PDFReader({
   }, []);
 
   // ─── Mobile Touch Gestures: Pinch-to-zoom & Double-tap Zoom ───────────────
+  // Read zoom/toolMode through refs: re-binding the listeners on every zoom step
+  // reset the gesture state mid-pinch, so pinch-zoom stalled after one increment.
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const toolModeRef = useRef(toolMode);
+  toolModeRef.current = toolMode;
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -237,12 +249,12 @@ export default function PDFReader({
     };
 
     const handleTouchStart = (e: TouchEvent) => {
-      if (toolMode !== 'view') return;
+      if (toolModeRef.current !== 'view') return;
 
       if (e.touches.length === 2) {
         isPinching = true;
         initialPinchDistance = calcDistance(e.touches);
-        initialZoomOnPinch = zoom;
+        initialZoomOnPinch = zoomRef.current;
       } else if (e.touches.length === 1) {
         // Do not double-tap zoom if user is tapping or selecting text inside the text layer!
         const target = e.target as HTMLElement | null;
@@ -267,7 +279,7 @@ export default function PDFReader({
     };
 
     const handleTouchMove = (e: TouchEvent) => {
-      if (!isPinching || e.touches.length !== 2 || toolMode !== 'view') return;
+      if (!isPinching || e.touches.length !== 2 || toolModeRef.current !== 'view') return;
 
       const currentDistance = calcDistance(e.touches);
       if (initialPinchDistance > 0) {
@@ -293,7 +305,7 @@ export default function PDFReader({
       container.removeEventListener('touchmove', handleTouchMove);
       container.removeEventListener('touchend', handleTouchEnd);
     };
-  }, [toolMode, zoom]);
+  }, []);
 
   // ─── Fullscreen listener ──────────────────────────────────────────────────
   useEffect(() => {
@@ -302,9 +314,16 @@ export default function PDFReader({
     return () => document.removeEventListener('fullscreenchange', handler);
   }, []);
 
-  // Deselect shape when clicking outside
+  // Deselect shape when clicking outside; close toolbar dropdowns on outside click
+  const toolbarRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const handler = () => setSelectedShapeId(null);
+    const handler = (e: MouseEvent) => {
+      setSelectedShapeId(null);
+      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
+        setShapesDropdownOpen(false);
+        setPaletteOpen(false);
+      }
+    };
     document.addEventListener('click', handler);
     return () => document.removeEventListener('click', handler);
   }, []);
@@ -471,20 +490,22 @@ export default function PDFReader({
   }, [currentPage, isContinuous, scrollToPage]);
 
   // ─── Selected Note sync (open note card and jump to note on click) ──────────
+  // Runs only when a new note id is selected. Depending on currentPage here used to
+  // snap the reader back to the note's page on every navigation until the card closed.
+  const noteSyncRef = useRef({ notes, currentPage, isContinuous, onChangePage, scrollToPage, onClearSelectedNoteId });
+  noteSyncRef.current = { notes, currentPage, isContinuous, onChangePage, scrollToPage, onClearSelectedNoteId };
   useEffect(() => {
-    if (selectedNoteId && notes.length > 0) {
-      const match = notes.find((n) => n.id === selectedNoteId);
-      if (match) {
-        setSelectedNote(match);
-        if (match.page !== currentPage) {
-          onChangePage(match.page);
-        }
-        if (isContinuous) {
-          scrollToPage(match.page, 'smooth');
-        }
-      }
+    if (!selectedNoteId) return;
+    const ctx = noteSyncRef.current;
+    const match = ctx.notes.find((n) => n.id === selectedNoteId);
+    if (match) {
+      setSelectedNote(match);
+      if (match.page !== ctx.currentPage) ctx.onChangePage(match.page);
+      if (ctx.isContinuous) ctx.scrollToPage(match.page, 'smooth');
     }
-  }, [selectedNoteId, notes, currentPage, isContinuous, onChangePage, scrollToPage]);
+    // Consume the request so selecting the same note again re-triggers the jump
+    ctx.onClearSelectedNoteId?.();
+  }, [selectedNoteId]);
 
   const handlePageSelectAndScroll = (pageNum: number) => {
     if (pageNum >= 1 && pageNum <= totalPages) {
@@ -492,6 +513,39 @@ export default function PDFReader({
       if (isContinuous) {
         scrollToPage(pageNum, 'smooth');
       }
+    }
+  };
+
+  // ─── Keyboard page navigation (single-page mode) ──────────────────────────
+  useEffect(() => {
+    if (isContinuous) return;
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (
+        e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey ||
+        (t && t.closest('input, textarea, select, [contenteditable="true"]'))
+      ) return;
+      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        if (currentPage < totalPages) { e.preventDefault(); onChangePage(currentPage + 1); }
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        if (currentPage > 1) { e.preventDefault(); onChangePage(currentPage - 1); }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isContinuous, currentPage, totalPages, onChangePage]);
+
+  // ─── Page-jump input keeps a local draft so it can be cleared while typing ─
+  const [pageDraft, setPageDraft] = useState<string>(String(currentPage));
+  useEffect(() => setPageDraft(String(currentPage)), [currentPage]);
+  const commitPageDraft = () => {
+    const v = parseInt(pageDraft, 10);
+    if (!isNaN(v)) {
+      const clamped = Math.max(1, Math.min(totalPages, v));
+      if (clamped !== currentPage) handlePageSelectAndScroll(clamped);
+      setPageDraft(String(clamped));
+    } else {
+      setPageDraft(String(currentPage));
     }
   };
 
@@ -516,16 +570,29 @@ export default function PDFReader({
   }, [pdf, currentPage, containerWidth]);
 
   // ─── Stabilised annotation callbacks (React.memo equality) ───────────────
-  const stableOnAddHighlight = useCallback(onAddHighlight, []);
-  const stableOnDeleteHighlight = useCallback(onDeleteHighlight, []);
-  const stableOnAddNote = useCallback(onAddNote, []);
-  const stableOnDeleteNote = useCallback(onDeleteNote, []);
-  const stableOnAddInkStroke = useCallback(onAddInkStroke, []);
-  const stableOnDeleteInkStroke = useCallback(onDeleteInkStroke, []);
-  const stableOnAddShape = useCallback(onAddShape, []);
-  const stableOnDeleteShape = useCallback(onDeleteShape, []);
-  const stableOnAddTextBox = useCallback(onAddTextBox, []);
-  const stableOnDeleteTextBox = useCallback(onDeleteTextBox, []);
+  // Identity-stable wrappers that always call the LATEST handler (via ref).
+  // Previously useCallback(fn, []) froze the first-render handler, so after
+  // switching books annotations could be written with stale book/state.
+  const handlersRef = useRef({
+    onAddHighlight, onDeleteHighlight, onAddNote, onDeleteNote,
+    onAddInkStroke, onDeleteInkStroke, onAddShape, onDeleteShape,
+    onAddTextBox, onDeleteTextBox,
+  });
+  handlersRef.current = {
+    onAddHighlight, onDeleteHighlight, onAddNote, onDeleteNote,
+    onAddInkStroke, onDeleteInkStroke, onAddShape, onDeleteShape,
+    onAddTextBox, onDeleteTextBox,
+  };
+  const stableOnAddHighlight = useCallback((h: Parameters<typeof onAddHighlight>[0]) => handlersRef.current.onAddHighlight(h), []);
+  const stableOnDeleteHighlight = useCallback((id: string) => handlersRef.current.onDeleteHighlight(id), []);
+  const stableOnAddNote = useCallback((n: Parameters<typeof onAddNote>[0]) => handlersRef.current.onAddNote(n), []);
+  const stableOnDeleteNote = useCallback((id: string) => handlersRef.current.onDeleteNote(id), []);
+  const stableOnAddInkStroke = useCallback((s: Parameters<typeof onAddInkStroke>[0]) => handlersRef.current.onAddInkStroke(s), []);
+  const stableOnDeleteInkStroke = useCallback((id: string) => handlersRef.current.onDeleteInkStroke(id), []);
+  const stableOnAddShape = useCallback((s: Parameters<typeof onAddShape>[0]) => handlersRef.current.onAddShape(s), []);
+  const stableOnDeleteShape = useCallback((id: string) => handlersRef.current.onDeleteShape(id), []);
+  const stableOnAddTextBox = useCallback((t: Parameters<typeof onAddTextBox>[0]) => handlersRef.current.onAddTextBox(t), []);
+  const stableOnDeleteTextBox = useCallback((id: string) => handlersRef.current.onDeleteTextBox(id), []);
   const stableOnSelectShapeId = useCallback(setSelectedShapeId, []);
   const stableOnSelectNote = useCallback(setSelectedNote, []);
 
@@ -655,7 +722,7 @@ export default function PDFReader({
     >
       {/* ── Floating Reading Document Toolbar (Minimalist Clean Floating Style) ── */}
       <div className="z-20 px-3 sm:px-6 pt-3 pb-1 shrink-0 flex justify-center w-full pointer-events-none">
-        <div className="flex items-center gap-1.5 sm:gap-2.5 px-3 py-1.5 rounded-full bg-white/95 dark:bg-stone-900/95 backdrop-blur-xl border border-stone-200/80 dark:border-stone-700/80 shadow-[0_4px_24px_-2px_rgba(0,0,0,0.08),0_1px_3px_rgba(0,0,0,0.04)] dark:shadow-[0_4px_24px_-2px_rgba(0,0,0,0.6)] pointer-events-auto select-none">
+        <div ref={toolbarRef} className="flex flex-wrap items-center justify-center max-w-full gap-1.5 sm:gap-2.5 px-3 py-1.5 rounded-2xl sm:rounded-full bg-white/95 dark:bg-stone-900/95 backdrop-blur-xl border border-stone-200/80 dark:border-stone-700/80 shadow-[0_4px_24px_-2px_rgba(0,0,0,0.08),0_1px_3px_rgba(0,0,0,0.04)] dark:shadow-[0_4px_24px_-2px_rgba(0,0,0,0.6)] pointer-events-auto select-none">
           {/* 1. Page navigation Pill */}
           <div className="flex items-center gap-0.5 shrink-0 bg-stone-100/80 dark:bg-stone-800/80 p-0.5 rounded-full border border-stone-200/60 dark:border-stone-700/60">
             <button
@@ -670,15 +737,23 @@ export default function PDFReader({
             <div className="flex items-center gap-0.5 text-xs font-medium px-1.5">
               <input
                 id="reader-page-jump"
-                type="number"
-                min={1}
-                max={totalPages}
-                value={currentPage}
-                onChange={(e) => {
-                  const v = parseInt(e.target.value, 10);
-                  if (v >= 1 && v <= totalPages) handlePageSelectAndScroll(v);
+                type="text"
+                inputMode="numeric"
+                aria-label="Current page"
+                value={pageDraft}
+                onChange={(e) => setPageDraft(e.target.value.replace(/[^0-9]/g, ''))}
+                onBlur={commitPageDraft}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    commitPageDraft();
+                    (e.target as HTMLInputElement).blur();
+                  } else if (e.key === 'Escape') {
+                    setPageDraft(String(currentPage));
+                    (e.target as HTMLInputElement).blur();
+                  }
                 }}
-                className="w-7 text-center bg-transparent outline-none font-bold text-[#fa5d19]"
+                style={{ width: `${Math.max(2, String(totalPages).length) + 1}ch` }}
+                className="text-center bg-transparent outline-none font-bold text-[#fa5d19] rounded focus:bg-white dark:focus:bg-stone-900"
               />
               <span className="text-stone-400 font-normal">/ {totalPages}</span>
             </div>
@@ -949,6 +1024,14 @@ export default function PDFReader({
             </div>
           )}
 
+          {!loading && loadError && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-6 text-center">
+              <FileText size={28} className="text-rose-500" />
+              <p className="text-sm font-semibold text-stone-800 dark:text-stone-200">Couldn't open this PDF</p>
+              <p className="text-xs text-stone-500 max-w-sm">{loadError}</p>
+            </div>
+          )}
+
           {!loading && pdf && (
             <div className="w-full flex flex-col items-center min-h-full">
               {isContinuous ? (
@@ -1008,7 +1091,7 @@ export default function PDFReader({
 
       {/* ── Selected note card ───────────────────────────────────────────── */}
       {selectedNote && (
-        <div className="absolute top-20 right-6 z-50 p-4 w-72 rounded-2xl shadow-xl border border-(--color-outline-variant) bg-(--color-surface) text-(--color-on-surface)">
+        <div className="absolute top-20 right-3 sm:right-6 z-50 p-4 w-72 max-w-[calc(100%-1.5rem)] rounded-2xl shadow-xl border border-(--color-outline-variant) bg-(--color-surface) text-(--color-on-surface)">
           <div className="flex items-center justify-between mb-2 pb-2 border-b border-(--color-outline-variant)">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
               Note — Page {selectedNote.page}
