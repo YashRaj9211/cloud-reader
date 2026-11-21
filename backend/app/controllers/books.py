@@ -1,4 +1,6 @@
+import logging
 import uuid
+from urllib.parse import quote
 from datetime import datetime, timezone
 from typing import List, Optional, Dict
 from fastapi import HTTPException, UploadFile, Response, status
@@ -13,6 +15,8 @@ from app.schema.document_processing import DocumentProcessingResponse
 from app.services.google_drive_service import google_drive_service, GoogleDriveAuthError
 from app.services.vector_store_service import vector_store_service
 
+logger = logging.getLogger(__name__)
+
 
 def handle_controller_error(e: Exception, context_msg: str) -> HTTPException:
     err_str = str(e)
@@ -25,6 +29,13 @@ def handle_controller_error(e: Exception, context_msg: str) -> HTTPException:
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail=f"{context_msg}: {err_str}"
     )
+
+
+def _pdf_headers(filename: str) -> dict:
+    """Content-Disposition that survives quotes and non-ASCII names (headers are latin-1)."""
+    name = filename if filename.lower().endswith(".pdf") else f"{filename}.pdf"
+    ascii_name = name.encode("ascii", "ignore").decode().replace('"', "").replace("\\", "") or "document.pdf"
+    return {"Content-Disposition": f"inline; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}"}
 
 
 def empty_progress(page: int = 1) -> BookProgress:
@@ -93,25 +104,31 @@ async def get_book_content_controller(
     from app.services.document_storage_service import document_storage_service
 
     try:
+        db_user = _get_or_create_db_user(db, schema_user) if db else None
+
         # Check if book_id is internal document UUID and local file exists
-        if db and (book_id.count("-") == 4 or len(book_id) == 36):
-            doc = db.query(Document).filter(Document.id == book_id).first()
+        if db_user and (book_id.count("-") == 4 or len(book_id) == 36):
+            doc = db.query(Document).filter(
+                Document.id == book_id,
+                Document.user_id == db_user.id,
+            ).first()
             if doc:
                 local_path = document_storage_service.get_document_path(doc.user_id, doc.id)
                 if local_path and local_path.exists():
                     return Response(
                         content=local_path.read_bytes(),
                         media_type="application/pdf",
-                        headers={"Content-Disposition": f'inline; filename="{doc.filename or book_id}.pdf"'}
+                        headers=_pdf_headers(doc.filename or book_id),
                     )
 
-        # Fallback to Google Drive download
+        # Fallback to Google Drive download (scoped by the user's own Drive token)
         content = await google_drive_service.download_pdf_content(token, book_id)
 
         # Cache file locally if internal document exists
-        if db:
+        if db_user:
             doc = db.query(Document).filter(
-                (Document.id == book_id) | (Document.google_drive_file_id == book_id)
+                (Document.id == book_id) | (Document.google_drive_file_id == book_id),
+                Document.user_id == db_user.id,
             ).first()
             if doc:
                 try:
@@ -127,7 +144,7 @@ async def get_book_content_controller(
         return Response(
             content=content,
             media_type="application/pdf",
-            headers={"Content-Disposition": f'inline; filename="{book_id}.pdf"'}
+            headers=_pdf_headers(book_id),
         )
     except Exception as e:
         raise handle_controller_error(e, "Failed to download book content")
@@ -186,7 +203,7 @@ async def delete_book_controller(book_id: str, auth_data: tuple[User, str]) -> d
             del sync_data.books[book_id]
             await google_drive_service.update_sync_file(token, sync_file_id, sync_data)
 
-    # 3. Purge vector chunks from ChromaDB and clean up DB/filesystem
+        # 3. Purge vector chunks from ChromaDB and clean up DB/filesystem
         from app.configs.db.config import SessionLocal
         from app.services.document_storage_service import document_storage_service
         if SessionLocal:
@@ -248,8 +265,12 @@ async def index_book_controller(
     book_id: str,
     auth_data: tuple[User, str],
     db: Session,
+    force: bool = False,
 ) -> dict:
     """
+    If the document is already INDEXED (with chunks present) or PROCESSING, returns
+    status "already_indexed"/"already_processing" without touching anything unless force=True.
+
     Triggers the 5-stage asynchronous Kafka pipeline to index a PDF document:
     1. Ensures PostgreSQL User & Document records exist.
     2. Initializes/resets DocumentProcessing record.
@@ -293,6 +314,27 @@ async def index_book_controller(
         db.commit()
         db.refresh(doc)
     else:
+        if not force:
+            # Guard against accidental re-index (double click, second tab, stale UI)
+            if doc.status == DocumentStatus.PROCESSING:
+                return {
+                    "status": "already_processing",
+                    "document_id": doc.id,
+                    "filename": doc.filename,
+                    "message": f"'{doc.filename}' is already being indexed.",
+                }
+            if doc.status == DocumentStatus.INDEXED:
+                chunk_count = vector_store_service.count_chunks_for_document(
+                    document_id=doc.id, user_id=db_user.id
+                )
+                # None = Chroma unreachable; err on the side of not wiping the index
+                if chunk_count is None or chunk_count > 0:
+                    return {
+                        "status": "already_indexed",
+                        "document_id": doc.id,
+                        "filename": doc.filename,
+                        "message": f"'{doc.filename}' is already indexed.",
+                    }
         doc.status = DocumentStatus.PROCESSING
         db.commit()
 
@@ -396,7 +438,10 @@ async def get_book_index_status_controller(
     # If the database record indicates INDEXED, verify vector store actually has the chunks
     if proc_rec.status == DocumentStatus.INDEXED or doc.status == DocumentStatus.INDEXED:
         chunk_count = vector_store_service.count_chunks_for_document(document_id=doc.id, user_id=db_user.id)
-        if chunk_count == 0:
+        if chunk_count is None:
+            # ChromaDB unreachable: state unknown, don't downgrade the record
+            pass
+        elif chunk_count == 0:
             # Index is missing from ChromaDB (e.g. docker container recreated or wiped)
             proc_rec.status = DocumentStatus.FAILED
             proc_rec.error_message = "Vector index is missing from database. Please click Re-index."
@@ -457,7 +502,9 @@ async def get_all_books_index_status_controller(
             # Health & Integrity check for INDEXED documents
             if proc_rec.status == DocumentStatus.INDEXED or doc.status == DocumentStatus.INDEXED:
                 chunk_count = vector_store_service.count_chunks_for_document(document_id=doc.id, user_id=db_user.id)
-                if chunk_count == 0:
+                if chunk_count is None:
+                    pass  # ChromaDB unreachable: state unknown, keep record as-is
+                elif chunk_count == 0:
                     proc_rec.status = DocumentStatus.FAILED
                     proc_rec.error_message = "Vector index is missing from database. Please click Re-index."
                     proc_rec.processed_chunks = 0

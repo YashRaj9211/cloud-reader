@@ -1,11 +1,44 @@
+import os
+import re
 import time
 from typing import Optional
+from urllib.parse import urlencode, urlparse
 from fastapi import HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from app.config import FRONTEND_URL, TOKEN_STORAGE_COOKIE, COOKIE_SECURE, COOKIE_SAMESITE
 from app.schemas import AuthStatus, GoogleTokenRequest, User
 from app.services.google_auth_service import google_auth_service
 from app.services.session_store import session_store
+
+
+_LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+_TRUSTED_ORIGIN_RE = re.compile(r"^https://([a-z0-9-]+\.)*prjly\.org$")
+
+
+def _safe_frontend_target(state: Optional[str]) -> str:
+    """
+    The OAuth `state` may carry the frontend origin to return to (local testing).
+    Only trusted origins are honoured: the session token is appended to this URL,
+    so an arbitrary origin here would hand the user's session to a third party.
+    """
+    if not state or not state.startswith("http"):
+        return FRONTEND_URL
+    parsed = urlparse(state)
+    origin = f"{parsed.scheme}://{parsed.netloc}".lower()
+    extra = {o.strip().rstrip("/").lower() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()}
+    if (
+        origin == FRONTEND_URL.rstrip("/").lower()
+        or origin in extra
+        or (parsed.hostname in _LOCAL_HOSTS and parsed.scheme in ("http", "https"))
+        or _TRUSTED_ORIGIN_RE.match(origin)
+    ):
+        return state
+    return FRONTEND_URL
+
+
+def _with_query(url: str, params: dict) -> str:
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}{urlencode(params)}"
 
 
 async def get_auth_url_controller(redirect_uri: Optional[str] = None, state: Optional[str] = None) -> dict:
@@ -40,8 +73,8 @@ async def oauth_callback_controller(code: str, state: Optional[str] = None) -> R
         )
 
         # Support local frontend testing: if state contains a valid HTTP(S) origin, redirect there
-        frontend_target = state if (state and state.startswith("http")) else FRONTEND_URL
-        redirect_target = f"{frontend_target}?auth_success=1&token={session_token}"
+        frontend_target = _safe_frontend_target(state)
+        redirect_target = _with_query(frontend_target, {"auth_success": 1, "token": session_token})
         res = RedirectResponse(url=redirect_target)
         res.set_cookie(
             key=TOKEN_STORAGE_COOKIE,
@@ -53,8 +86,8 @@ async def oauth_callback_controller(code: str, state: Optional[str] = None) -> R
         )
         return res
     except Exception as e:
-        frontend_target = state if (state and state.startswith("http")) else FRONTEND_URL
-        redirect_err = f"{frontend_target}?auth_error={str(e)}"
+        frontend_target = _safe_frontend_target(state)
+        redirect_err = _with_query(frontend_target, {"auth_error": str(e)})
         return RedirectResponse(url=redirect_err)
 
 

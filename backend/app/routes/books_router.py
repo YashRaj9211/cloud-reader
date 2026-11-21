@@ -82,6 +82,7 @@ async def update_book_progress(
 @books_router.post("/{book_id}/index")
 async def index_book(
     book_id: str,
+    force: bool = False,
     auth_data: tuple[User, str] = Depends(get_current_user_and_token),
     db: Session = Depends(get_db),
 ):
@@ -89,8 +90,9 @@ async def index_book(
     Triggers asynchronous Kafka indexing pipeline for a PDF document.
     Dispatches event through 5 decoupled stages:
     Fetch -> Parse -> Chunk -> Embed -> ChromaDB store.
+    Skips (returns already_indexed / already_processing) unless force=true.
     """
-    return await index_book_controller(book_id=book_id, auth_data=auth_data, db=db)
+    return await index_book_controller(book_id=book_id, auth_data=auth_data, db=db, force=force)
 
 
 @books_router.get("/{book_id}/index-status", response_model=DocumentProcessingResponse)

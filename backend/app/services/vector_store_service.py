@@ -115,10 +115,10 @@ class VectorStoreService:
             logger.error("Error deleting chunks for user_id=%s: %s", user_id, e)
             raise
 
-    def count_chunks_for_document(self, document_id: str, user_id: str) -> int:
+    def count_chunks_for_document(self, document_id: str, user_id: str) -> Optional[int]:
         """
         Returns the number of chunks present in ChromaDB for a specific document and user.
-        Returns 0 if no chunks exist or if ChromaDB is unreachable.
+        Returns 0 if no chunks exist, or None if ChromaDB is unreachable (unknown state).
         """
         try:
             col = self.collection
@@ -134,13 +134,13 @@ class VectorStoreService:
             return 0
         except Exception as e:
             logger.warning("Failed to count chunks in ChromaDB for document_id=%s, user_id=%s: %s", document_id, user_id, e)
-            return 0
+            return None
 
     def has_chunks_for_document(self, document_id: str, user_id: str) -> bool:
         """
         Checks whether at least one chunk exists in ChromaDB for the given document and user.
         """
-        return self.count_chunks_for_document(document_id, user_id) > 0
+        return (self.count_chunks_for_document(document_id, user_id) or 0) > 0
 
     def search(
         self,

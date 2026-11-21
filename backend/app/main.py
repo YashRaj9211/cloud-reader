@@ -66,15 +66,6 @@ origins = list({
     *extra_origins,
 })
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_origin_regex=r"https://.*\.(netlify\.app|prjly\.org)",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # Authentication & OAuth Session Middleware
 app.add_middleware(AuthenticationMiddleware)
 
@@ -83,6 +74,18 @@ app.include_router(api_router)
 
 # Setup Prometheus metrics and request logging middleware (/metrics endpoint)
 setup_prometheus_and_monitoring(app)
+
+# CORS must be registered LAST so it is the outermost middleware (Starlette wraps in
+# reverse order). Otherwise 401s from AuthenticationMiddleware go out without CORS
+# headers and the browser reports a generic network error instead of "session expired".
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_origin_regex=r"https://.*\.(netlify\.app|prjly\.org)",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/")
