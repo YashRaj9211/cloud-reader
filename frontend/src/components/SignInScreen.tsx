@@ -15,7 +15,6 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../store';
 import { Button } from './ui/Button';
-import { BookAsciiIcon } from './ui/BookLoader';
 
 export const SignInScreen: React.FC = () => {
   const { darkMode, toggleDarkMode, authError, login } = useAppStore();
@@ -48,8 +47,8 @@ export const SignInScreen: React.FC = () => {
           {/* Top Brand Tag */}
           <div className="flex items-center justify-between relative z-10">
             <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-white text-[#fa5d19] shadow-lg flex items-center justify-center p-1">
-                <BookAsciiIcon size={26} animated color="brand" />
+              <div className="w-11 h-11 rounded-2xl bg-white text-[#fa5d19] shadow-lg flex items-center justify-center">
+                <BookOpen size={24} className="stroke-[2.5]" />
               </div>
               <div>
                 <span className="text-xl font-extrabold tracking-tight block leading-none text-white">

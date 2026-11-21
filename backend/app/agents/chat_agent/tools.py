@@ -11,6 +11,7 @@ from google.adk.tools import ToolContext
 from app.configs.db.config import SessionLocal
 from app.models.chapter import Chapter
 from app.models.document import Document
+from app.models.chat import ChatSession
 from app.schema.chat import QueryScope
 from app.schema.enums import ScopeType
 from app.services.query_service import query_service
@@ -31,17 +32,27 @@ def retrieve_document_context(query: str, tool_context: ToolContext) -> dict:
     scope_type_str = tool_context.state.get("scope_type", "ALL")
     scope_id = tool_context.state.get("scope_id")
 
-    if not user_id:
-        return {"status": "error", "message": "user_id is missing from session state", "results": []}
-
-    try:
-        scope_type = ScopeType(scope_type_str)
-    except ValueError:
-        scope_type = ScopeType.ALL
-
-    scope = QueryScope(type=scope_type, id=scope_id)
+    session_id = getattr(tool_context.session, "id", None) if hasattr(tool_context, "session") else None
 
     with SessionLocal() as db:
+        if not user_id and session_id:
+            # Fallback to DB if ADK state dropped the user_id due to deep copy semantics
+            chat_session = db.query(ChatSession).filter(ChatSession.id == session_id).first()
+            if chat_session:
+                user_id = chat_session.user_id
+                scope_type_str = chat_session.scope_type.value
+                scope_id = chat_session.scope_id
+
+        if not user_id:
+            return {"status": "error", "message": "user_id is missing and could not be resolved", "results": []}
+
+        try:
+            scope_type = ScopeType(scope_type_str)
+        except ValueError:
+            scope_type = ScopeType.ALL
+
+        scope = QueryScope(type=scope_type, id=scope_id)
+
         try:
             query_response = query_service.query(
                 query_text=query,

@@ -110,7 +110,11 @@
     - Leverages skill guidelines and references (`references/animation.md`, `references/visual-effects.md`, `references/creative-direction.md`, `references/color-systems.md`, etc.).
     - Generates self-contained, interactive, 60fps p5.js animations encapsulated in `p5js ... ` markdown blocks, rendered by the frontend's sandboxed iframe `P5Renderer` with play/pause, restart, code inspection, clipboard copy, and responsive fullscreen lightbox modal controls.
   - Multi-session chat history persisted in PostgreSQL and rehydrated into ADK sessions.
-  - **Server-Sent Events (SSE) Streaming & Resilient Persistence**: Streams chunked AI responses to the frontend in real-time. To prevent serverless PostgreSQL connection timeouts during long turns (such as multi-step Playwright PDF generation or in-depth RAG synthesis), the engine configures TCP keepalives and `pool_recycle`, and the chat controller implements resilient assistant message persistence that auto-reconnects with a fresh `SessionLocal` if the primary idle connection drops mid-stream.
+  - **Server-Sent Events (SSE) Streaming, Real-Time Thoughts & Action Statuses**:
+    - Streams chunked AI responses, model reasoning/thoughts (`thought`), and intermediate agent action statuses (`status`) to the frontend in real-time.
+    - Captures tool calls in flight (e.g., `"Searching indexed document passages..."`, `"Generating interactive simulation..."`, `"Synthesizing and compiling PDF study notes..."`) and displays them inside a collapsible `ThoughtAccordion` with a pulsing brain indicator and progress spinner before text answers appear.
+    - Retains accumulated thoughts alongside finalized messages for post-turn inspection.
+    - To prevent serverless PostgreSQL connection timeouts during long turns (such as multi-step Playwright PDF generation or in-depth RAG synthesis), the engine configures TCP keepalives and `pool_recycle`, and the chat controller implements resilient assistant message persistence that auto-reconnects with a fresh `SessionLocal` if the primary idle connection drops mid-stream.
   - **In-Memory PDF Notes Generation Specialist (`pdf_notes_agent/`)**:
     - Activated when the user requests study notes, revision summaries, study guides, cheatsheets, or PDF exports.
     - Retrieves relevant RAG context via `retrieve_document_context`, synthesizes comprehensive notes in structured semantic HTML (callout boxes, key concept blocks, tables, review questions, code blocks, executive summary), then calls `create_pdf_note` tool.
@@ -126,6 +130,13 @@
     - **Transport & Code Controls**: Inline and full-screen transport controls (Play, Pause, Restart, Code/Canvas view toggle, and One-click Code Copy with checkmark confirmation).
     - **Fullscreen Lightbox Experience**: Full-screen modal with darkened backdrop and quick keyboard shortcuts (`Space` to Play/Pause, `R` to Restart, `Esc` to Exit).
     - **One-Click Animation Discovery**: Quick action prompt chips in `ChatDrawer` and suggested prompts in `ChatMessageList` to trigger visual simulations with a single click.
+    - **Redesigned Modern Chat & Conversational History Drawer (`ChatDrawer.tsx`)**:
+      - **Collapsible Sliding History Panel**: Dedicated slide-out drawer (`History` icon with badge counter) featuring real-time search across past conversations, formatted timestamps, active session highlights, and one-click deletion with confirmation.
+      - **Inline Session Renaming**: Double-click or pen icon triggers quick inline editing of conversation titles with instant save.
+      - **Enhanced Knowledge Scope Selector**: Compact chip displaying current document, folder, or entire library scope with clean dropdown menu.
+      - **Auto-Expanding Textarea with Keyboard Shortcuts**: Multi-line auto-resizing input box supporting `Enter` to submit and `Shift + Enter` for new lines, with disabled states during generation.
+      - **Categorized Starter Cards & Quick Prompt Chips**: Redesigned empty state with 4 distinct prompt cards (Interactive Animation, Synthesize PDF Notes, Core Insights, Methodology & Data) and horizontal action chips above the prompt bar.
+      - **One-Click Message Clipboard Copy**: Hovering assistant responses displays a quick "Copy" trigger with checkmark visual feedback.
     - **PDF Notes Download Card**: When the assistant generates PDF notes via `pdf_notes_agent`, `ChatMessageList` automatically detects the download link in the response and renders a stylized **Generated PDF Notes** card (emerald-themed, with FileText icon, document title, A4 format badge, and two action buttons: **Download PDF** and **Open in Browser**).
     - **Suggested Prompts**: Includes `📝 Generate PDF study notes on this topic` alongside the existing animation prompt.
     - **Stitch On-Demand Interactive Animation Studio Window (`AnimationStudioWindow.tsx`)**:
@@ -137,6 +148,10 @@
       - **Seamless Chat Integration**: Chat messages containing p5.js blocks provide an "Open in Animation Studio ↗" button that elevates the animation directly into the docked studio window without cluttering the chat history.
 
 ### 5. Document Indexing Visibility & Dynamic AI Copilot Lifecycle
+- **Bulk Indexing Status Pre-fetch (`GET /api/books/index-statuses`)**:
+  - Automatically called upon dashboard landing (`initAuth` and `loadLibrary`) to retrieve a full map of indexing statuses across all user documents in a single query.
+  - Eliminates latency and accidental re-indexing triggers: every document in the library list immediately knows whether it is `INDEXED`, `PROCESSING`, `FAILED`, or unindexed without waiting for individual on-demand lookups or user clicks.
+  - Automatically resumes polling for any documents currently in `PROCESSING` state across browser reloads.
 - **Context-Aware Dynamic AI Copilot Header Button (`MainDashboard.tsx`)**:
   - The primary action button in the top navigation bar dynamically adapts to the current document's exact indexing lifecycle:
     1. **Unindexed Document (`UPLOADED` / `NOT_INDEXED`)**: Displays **`Index for AI`** (`Sparkles`). Clicking queues the document for processing via `startIndexing(activeBookId)`.
@@ -211,9 +226,8 @@
 - **Styling**: Tailwind CSS + Custom Design System (`index.css`)
 - **PDF Engine**: PDF.js (`pdfjs-dist`)
 - **Interactive Animation Engine**: p5.js 1.11.3 (`P5Renderer`) in sandboxed iframes + declarative `AnimationPlayer`
-- **ASCII Animation Engine**: 8-frame sequential page-flipping book animation (`BookLoader`, `BookAsciiIcon`) with SVG vector scaling and customizable glow effects
 - **State Management**: Zustand / React Hooks
-- **Icons & UI**: Lucide React, Radix UI primitives, Canvas 2D overlay, Modular ASCII Book Icon
+- **Icons & UI**: Lucide React, Radix UI primitives, Canvas 2D overlay
 
 ---
 

@@ -269,6 +269,13 @@ export async function fetchBookIndexStatus(bookId: string): Promise<DocumentProc
   return data;
 }
 
+export async function fetchBulkIndexStatuses(): Promise<Record<string, DocumentProcessingResponse>> {
+  const { data } = await apiClient.get<Record<string, DocumentProcessingResponse>>(
+    '/api/books/index-statuses'
+  );
+  return data;
+}
+
 export async function fetchBookMarkdown(bookId: string): Promise<DocumentMarkdownResponse> {
   const { data } = await apiClient.get<DocumentMarkdownResponse>(
     `/api/books/${bookId}/markdown`

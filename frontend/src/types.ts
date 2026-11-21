@@ -199,6 +199,8 @@ export interface ChatMessageResponse {
   created_at: string;
   sources?: SourceCitation[];
   generated_pdf?: GeneratedPdfPayload;
+  thought?: string;
+  status?: string;
 }
 
 export interface ChatSessionResponse {

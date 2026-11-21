@@ -1,6 +1,7 @@
+import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { motion } from 'framer-motion';
-import { Bot, User as UserIcon, PlayCircle, Sliders, FileText, Download, ExternalLink, CheckCircle2, Cloud } from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { Bot, User as UserIcon, PlayCircle, Sliders, FileText, Download, ExternalLink, CheckCircle2, Cloud, Brain, ChevronDown, ChevronRight, Loader2, Copy, Check } from 'lucide-react';
 import { ChatMessageResponse } from '../../types';
 import { CitationCard } from './CitationCard';
 import AnimationPlayer from '../AnimationPlayer';
@@ -134,46 +135,107 @@ export interface ChatMessageListProps {
   onPromptClick?: (prompt: string) => void;
 }
 
+const ThoughtAccordion: React.FC<{ thought?: string; status?: string; isLive?: boolean }> = ({
+  thought,
+  status,
+  isLive,
+}) => {
+  const [isOpen, setIsOpen] = useState(false);
+
+  if (!thought && !status) return null;
+
+  return (
+    <div className="mb-3 rounded-lg border border-stone-200/80 dark:border-stone-700/70 bg-stone-50/70 dark:bg-stone-800/50 overflow-hidden text-xs">
+      <button
+        onClick={() => setIsOpen(!isOpen)}
+        className="w-full px-2.5 py-1.5 flex items-center justify-between text-stone-600 dark:text-stone-300 hover:bg-stone-200/40 dark:hover:bg-stone-700/40 transition-colors cursor-pointer select-none"
+      >
+        <div className="flex items-center gap-1.5 font-medium">
+          <Brain className={`w-3.5 h-3.5 ${isLive ? 'text-[#fa5d19] animate-pulse' : 'text-stone-400'}`} />
+          <span>{status || (isLive ? 'Thinking & reasoning...' : 'Reasoning process')}</span>
+        </div>
+        <div className="flex items-center gap-1 text-[11px] text-stone-400">
+          {isLive && <Loader2 className="w-3 h-3 animate-spin text-[#fa5d19]" />}
+          {isOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+        </div>
+      </button>
+
+      {isOpen && thought && (
+        <div className="px-2.5 py-2 border-t border-stone-200/60 dark:border-stone-700/50 font-mono text-[11px] leading-relaxed text-stone-500 dark:text-stone-400 bg-stone-100/40 dark:bg-stone-900/40 max-h-48 overflow-y-auto whitespace-pre-wrap">
+          {thought}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const ChatMessageList: React.FC<ChatMessageListProps> = ({
   messages,
   loading = false,
   onJumpToPage,
   onPromptClick,
 }) => {
-  const suggestedPrompts = [
-    '🎨 Animate the main concept with p5.js',
-    '📝 Generate PDF study notes on this topic',
-    'Summarize this document',
-    'What are the key findings?',
-    '🎬 Create an interactive simulation of this topic',
-    'Extract all data tables and metrics',
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+
+  const suggestedCards = [
+    {
+      icon: '🎨',
+      title: 'Interactive Animation',
+      prompt: 'Generate an interactive p5.js animation to visually explain the main concept of this document',
+    },
+    {
+      icon: '📝',
+      title: 'Synthesize PDF Notes',
+      prompt: 'Generate comprehensive study notes and key concept summaries for this document',
+    },
+    {
+      icon: '💡',
+      title: 'Core Insights',
+      prompt: 'What are the top 5 key takeaways and conclusions explained in this document?',
+    },
+    {
+      icon: '🔍',
+      title: 'Methodology & Data',
+      prompt: 'Extract the methodology, key formulas, and primary findings from the text',
+    },
   ];
+
+  const handleCopy = (text: string, index: number) => {
+    navigator.clipboard.writeText(text);
+    setCopiedIndex(index);
+    setTimeout(() => setCopiedIndex(null), 2000);
+  };
 
   if (messages.length === 0 && !loading) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-stone-500 dark:text-stone-400">
-        <div className="w-12 h-12 rounded-2xl bg-[#fa5d19]/10 text-[#fa5d19] flex items-center justify-center mb-3">
+        <div className="w-12 h-12 rounded-2xl bg-[#fa5d19]/10 text-[#fa5d19] flex items-center justify-center mb-3 shadow-xs">
           <Bot className="w-6 h-6" />
         </div>
-        <h4 className="font-semibold text-stone-900 dark:text-stone-100 mb-1">
-          Scoped AI Assistant
+        <h4 className="font-semibold text-sm text-stone-900 dark:text-stone-100 mb-1">
+          Document Intelligence Copilot
         </h4>
-        <p className="text-xs text-stone-500 dark:text-stone-400 max-w-xs mb-5">
-          Ask questions grounded by indexed chunks with exact page citations and vector similarity.
+        <p className="text-xs text-stone-500 dark:text-stone-400 max-w-xs mb-6">
+          Ask questions grounded strictly on vector chunks with page citations, code simulations, and study notes.
         </p>
 
         {onPromptClick && (
-          <div className="flex flex-col gap-2 w-full max-w-xs text-left">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-stone-400">
-              Suggested Prompts
-            </span>
-            {suggestedPrompts.map((prompt) => (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full max-w-sm text-left">
+            {suggestedCards.map((card) => (
               <button
-                key={prompt}
-                onClick={() => onPromptClick(prompt)}
-                className="text-xs px-3 py-2 rounded-lg bg-stone-100 hover:bg-stone-200 dark:bg-stone-800 dark:hover:bg-stone-700 text-stone-700 dark:text-stone-200 text-left transition-colors border border-stone-200/60 dark:border-stone-700/60"
+                key={card.title}
+                onClick={() => onPromptClick(card.prompt)}
+                className="p-2.5 rounded-xl bg-stone-50 hover:bg-stone-100 dark:bg-[#161619] dark:hover:bg-stone-800/80 text-stone-700 dark:text-stone-200 transition-all border border-stone-200/70 dark:border-stone-800 text-left cursor-pointer group shadow-2xs"
               >
-                "{prompt}"
+                <div className="flex items-center gap-1.5 mb-1">
+                  <span className="text-sm">{card.icon}</span>
+                  <span className="text-xs font-semibold text-stone-900 dark:text-stone-100 group-hover:text-[#fa5d19] transition-colors">
+                    {card.title}
+                  </span>
+                </div>
+                <p className="text-[11px] text-stone-400 dark:text-stone-500 line-clamp-2 leading-tight">
+                  {card.prompt}
+                </p>
               </button>
             ))}
           </div>
@@ -192,37 +254,69 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
             key={msg.id || index}
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
-            className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}
+            className={`flex gap-2.5 ${isUser ? 'justify-end' : 'justify-start'} group`}
           >
             {!isUser && (
-              <div className="w-7 h-7 rounded-full bg-[#fa5d19]/10 text-[#fa5d19] flex items-center justify-center shrink-0 mt-0.5">
-                <Bot className="w-4 h-4" />
+              <div className="w-7 h-7 rounded-lg bg-[#fa5d19]/10 text-[#fa5d19] flex items-center justify-center shrink-0 mt-0.5 border border-[#fa5d19]/20 shadow-2xs">
+                <Bot className="w-3.5 h-3.5" />
               </div>
             )}
 
             <div
-              className={`max-w-[85%] rounded-xl p-3.5 text-sm ${
+              className={`max-w-[88%] rounded-2xl p-3.5 text-sm ${
                 isUser
-                  ? 'bg-[#fa5d19] text-white rounded-br-none shadow-sm'
-                  : 'bg-stone-100 dark:bg-stone-800 text-stone-900 dark:text-stone-100 rounded-bl-none border border-stone-200/80 dark:border-stone-700/80'
+                  ? 'bg-[#fa5d19] text-white rounded-br-none shadow-xs'
+                  : 'bg-stone-50/90 dark:bg-[#161619] text-stone-900 dark:text-stone-100 rounded-bl-none border border-stone-200/80 dark:border-stone-800/90 shadow-2xs'
               }`}
             >
               {isUser ? (
-                <div className="whitespace-pre-wrap leading-relaxed font-sans text-[13px]">
+                <div className="whitespace-pre-wrap leading-relaxed font-sans text-xs sm:text-[13px]">
                   {msg.content}
                 </div>
               ) : (
-                <div className="text-[13px] leading-relaxed font-sans prose prose-xs dark:prose-invert max-w-none">
-                  <ReactMarkdown components={markdownComponents}>
-                    {/* If raw <!DOCTYPE html> ... </html> is present outside a code block, wrap it in ```p5js so it renders */}
-                    {/(?:<!DOCTYPE\s+html|<html[\s>])/i.test(msg.content) && !msg.content.includes('```p5js') && !msg.content.includes('```html')
-                      ? msg.content.replace(
-                          /(<!DOCTYPE\s+html[\s\S]*?<\/html>|<html[\s\S]*?<\/html>)/gi,
-                          '\n```p5js\n$1\n```\n'
-                        )
-                      : msg.content}
-                  </ReactMarkdown>
-                </div>
+                <>
+                  <ThoughtAccordion
+                    thought={msg.thought}
+                    status={msg.status}
+                    isLive={!msg.content && !!(msg.thought || msg.status)}
+                  />
+                  {msg.content ? (
+                    <div className="text-xs sm:text-[13px] leading-relaxed font-sans prose prose-xs dark:prose-invert max-w-none">
+                      <ReactMarkdown components={markdownComponents}>
+                        {/* If raw <!DOCTYPE html> ... </html> is present outside a code block, wrap it in ```p5js so it renders */}
+                        {/(?:<!DOCTYPE\s+html|<html[\s>])/i.test(msg.content) && !msg.content.includes('```p5js') && !msg.content.includes('```html')
+                          ? msg.content.replace(
+                              /(<!DOCTYPE\s+html[\s\S]*?<\/html>|<html[\s\S]*?<\/html>)/gi,
+                              '\n```p5js\n$1\n```\n'
+                            )
+                          : msg.content}
+                      </ReactMarkdown>
+                    </div>
+                  ) : null}
+
+                  {/* Copy message button */}
+                  {msg.content && (
+                    <div className="flex items-center justify-end mt-2 pt-1 border-t border-stone-200/40 dark:border-stone-800/40">
+                      <button
+                        onClick={() => handleCopy(msg.content, index)}
+                        className="text-[10px] text-stone-400 hover:text-stone-600 dark:hover:text-stone-300 flex items-center gap-1 transition-colors px-1.5 py-0.5 rounded hover:bg-stone-200/50 dark:hover:bg-stone-800"
+                        title="Copy response"
+                      >
+                        {copiedIndex === index ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-500" />
+                            <span className="text-emerald-500 font-medium">Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
 
               {/* Render sources citations for assistant messages if present */}

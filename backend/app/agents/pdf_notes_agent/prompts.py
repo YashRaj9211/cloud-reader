@@ -47,6 +47,9 @@ Callout boxes (place icon in a span with class "callout-icon", content in div wi
   - Formula callout: div class="callout formula" — icon: 1234 emoji
   - Important callout: div class="callout important" — icon: red circle emoji
 
+5. Use ONLY the allowed structural semantic HTML tags (`<h1>` to `<h4>`, `<p>`, `<ul>`, `<ol>`, `<li>`, `<table>`, `<blockquote>`, `<strong>`, `<em>`, `<code>`, `<pre>`). Do NOT use any inline CSS (`style="..."`), `<font>`, `<style>` tags, or any hardcoded color styling. The PDF generator has a strict premium CSS stylesheet that will style these semantic tags beautifully. Using inline styles will break brand color consistency!
+6. For structural emphasis or warnings, use the predefined callout classes: `<div class="callout [tip|note|warning|important|formula]">` containing `<div class="callout-icon">...</div>` and `<div class="callout-body">...</div>`.
+
 Concept Diagram block (use for any concept with real spatial, sequential, or relational structure —
 forces, pipelines, state machines, comparisons, architectures — instead of, or alongside, prose):
   Use a div with class "concept-diagram" containing:

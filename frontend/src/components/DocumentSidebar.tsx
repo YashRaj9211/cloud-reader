@@ -29,7 +29,6 @@ import { useAppStore } from "../store";
 import { FolderTree } from "./folders/FolderTree";
 import { IndexingProgressBar } from "./common/IndexingProgressBar";
 import { Button } from "./ui/Button";
-import { BookLoader, BookAsciiIcon } from "./ui/BookLoader";
 
 export interface DocumentSidebarProps {
   onClose?: () => void;
@@ -474,14 +473,9 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
             </div>
 
             {loadingDriveNotes && driveNotes.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-6 text-stone-400 gap-2">
-                <BookLoader
-                  size="xs"
-                  color="brand"
-                  text="Loading notes from Drive…"
-                  showGlow
-                  progress={true}
-                />
+              <div className="flex items-center justify-center py-6 text-stone-400 gap-2">
+                <Loader2 size={16} className="animate-spin text-[#fa5d19]" />
+                <span className="text-xs">Loading notes from Drive…</span>
               </div>
             ) : driveNotes.length === 0 ? (
               <div className="text-center py-6 px-3 bg-stone-50 dark:bg-stone-850/50 rounded-xl border border-dashed border-stone-200 dark:border-stone-800 text-stone-400">

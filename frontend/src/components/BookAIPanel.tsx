@@ -7,7 +7,6 @@ import {
 import ReactMarkdown from 'react-markdown';
 import P5Renderer from './P5Renderer';
 import AnimationPlayer from './AnimationPlayer';
-import { BookLoader, BookAsciiIcon } from './ui/BookLoader';
 import {
   processBook,
   getRagStatus,
@@ -298,7 +297,7 @@ export default function BookAIPanel({ bookId, bookName, darkMode, onClose }: Boo
         </div>
         <div className="flex items-center gap-2">
           {statusLoading
-            ? <BookAsciiIcon size={14} animated color="violet" />
+            ? <Loader2 size={11} className="animate-spin text-zinc-400" />
             : ragStatus
               ? (
                 <div className="flex items-center gap-1.5">
@@ -351,18 +350,23 @@ export default function BookAIPanel({ bookId, bookName, darkMode, onClose }: Boo
         </div>
       ) : isProcessing ? (
         <div className="flex flex-col items-center justify-center gap-4 p-6 flex-1 text-center">
-          <BookLoader
-            size="md"
-            color="violet"
-            text="Indexing book…"
-            subtext={
-              ragStatus?.total_chunks
-                ? `${ragStatus.total_chunks} chunks processed • Running pipeline`
-                : 'Parsing, chunking, and embedding content. This may take a minute for large books.'
-            }
-            showGlow
-            progress={true}
-          />
+          <div className="relative">
+            <div className="p-4 rounded-2xl bg-[#9061ff]/10 text-[#9061ff]">
+              <Cpu size={32} />
+            </div>
+            <div className="absolute -bottom-1 -right-1 rounded-full bg-[var(--color-surface)] p-0.5">
+              <Loader2 size={14} className="animate-spin text-[#fa5d19]" />
+            </div>
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-1">Indexing book…</h3>
+            <p className="text-xs text-zinc-500 leading-relaxed">
+              Parsing, chunking, and embedding the content. This may take a minute for large books.
+            </p>
+            <p className="text-[10px] font-mono text-[#fa5d19] mt-3 animate-pulse">
+              {ragStatus.total_chunks ? `${ragStatus.total_chunks} chunks processed` : 'Running pipeline…'}
+            </p>
+          </div>
         </div>
       ) : (
         <>
@@ -521,7 +525,7 @@ function ChatTab({
             id="chat-send-btn"
             className="shrink-0 p-1.5 rounded-lg bg-[#9061ff] text-white disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[#7c3aed] transition-colors"
           >
-            {streaming ? <BookAsciiIcon size={14} animated color="text-white" /> : <Send size={13} />}
+            {streaming ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
           </button>
         </div>
         <p className="text-[9px] text-zinc-400 mt-1.5 text-center">Shift+Enter for new line • answers cite page numbers</p>
@@ -611,14 +615,8 @@ function NotesTab({
       {/* Notes list */}
       <div className="flex-1 overflow-y-auto custom-scrollbar p-2 space-y-2">
         {notesLoading && !hasNotes && (
-          <div className="flex flex-col items-center justify-center py-8">
-            <BookLoader
-              size="sm"
-              color="violet"
-              text="Loading notes…"
-              showGlow
-              progress={true}
-            />
+          <div className="flex items-center justify-center py-8">
+            <Loader2 size={18} className="animate-spin text-zinc-400" />
           </div>
         )}
 
@@ -643,7 +641,7 @@ function NotesTab({
                 className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-[#9061ff]/5 border border-[#9061ff]/20 animate-pulse"
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <BookAsciiIcon size={14} animated color="violet" className="shrink-0" />
+                  <Loader2 size={12} className="animate-spin text-[#9061ff] shrink-0" />
                   <div className="min-w-0">
                     <p className="text-[11px] font-medium text-[var(--color-on-surface)] truncate">
                       {note.chapter_title || (note.scope === 'full' ? 'Full Book Overview' : 'Chapter Notes')}

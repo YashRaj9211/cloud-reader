@@ -252,16 +252,42 @@ class ADKAgentOrchestrator:
                 parts=[types.Part.from_text(text=user_message)],
             ),
         ):
-            # Stream partial chunks as they arrive
-            if getattr(event, "partial", False) and event.content and event.content.parts:
+            # Check for tool / agent actions to provide real-time status to the user
+            try:
+                fn_calls = event.get_function_calls() if hasattr(event, "get_function_calls") else []
+                if fn_calls:
+                    for fc in fn_calls:
+                        name = getattr(fc, "name", "")
+                        if "retrieve" in name:
+                            yield {"type": "status", "status": "Searching indexed document passages..."}
+                        elif "p5js" in name:
+                            yield {"type": "status", "status": "Generating interactive simulation..."}
+                        elif "pdf_note" in name:
+                            yield {"type": "status", "status": "Synthesizing and compiling PDF study notes..."}
+                        elif "memory" in name:
+                            yield {"type": "status", "status": "Checking conversation history..."}
+                        else:
+                            yield {"type": "status", "status": f"Running action ({name})..."}
+            except Exception as e:
+                logger.debug("Error inspecting event function calls: %s", e)
+
+            # Stream partial chunks and thoughts as they arrive
+            if event.is_partial_response() and event.content and event.content.parts:
                 for part in event.content.parts:
-                    if part.text:
+                    # Model thinking / reasoning part
+                    if getattr(part, "thought", False):
+                        text_val = getattr(part, "text", None) or ""
+                        if text_val:
+                            yield {"type": "thought", "text": text_val}
+                    elif getattr(part, "text", None):
                         yield {"type": "chunk", "text": part.text}
 
             # Collect the final complete response text for memory and the final payload
             if event.is_final_response() and event.content and event.content.parts:
                 for part in event.content.parts:
-                    if part.text:
+                    if getattr(part, "thought", False):
+                        continue
+                    if getattr(part, "text", None):
                         assistant_parts.append(part.text)
 
         # Retrieve updated sources from state

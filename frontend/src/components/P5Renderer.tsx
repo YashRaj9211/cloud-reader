@@ -9,8 +9,8 @@ interface P5RendererProps {
 
 /**
  * Renders a p5.js sketch inside a sandboxed iframe.
- * Supports inline rendering inside chat messages as well as
- * an expansive full-screen lightbox modal.
+ * Toolbar chrome and surround use the NOC warm-paper palette so the canvas
+ * feels like it lives on a physical sketchbook page rather than a dark UI.
  */
 const P5Renderer = memo(function P5Renderer({ code }: P5RendererProps) {
   const inlineIframeRef = useRef<HTMLIFrameElement>(null);
@@ -24,11 +24,9 @@ const P5Renderer = memo(function P5Renderer({ code }: P5RendererProps) {
 
   const { setActiveAnimation, setAnimationStudioOpen, activeBookPage, activeBookId } = useAppStore();
 
-  // Extract a readable title if present in comment or code
   const titleMatch = cleanCode.match(/\/\/\s*(?:Title:|Topic:)?\s*([^\n\r]+)/i);
   const detectedTitle = titleMatch ? titleMatch[1].trim() : 'Dynamic Concept Simulation';
 
-  // Check if the sketch has the minimum structure to run
   const isComplete =
     /<!DOCTYPE\s+html|<html[\s>]|<body[\s>]/i.test(cleanCode) ||
     /function\s+setup\s*\(|setup\s*=\s*(?:function|\()/.test(cleanCode) ||
@@ -42,7 +40,14 @@ const P5Renderer = memo(function P5Renderer({ code }: P5RendererProps) {
   const [showCode, setShowCode] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  // Debounce code updates to avoid spamming the iframe during token streaming
+  // NOC warm-paper palette constants for toolbar chrome
+  const NOC_BG     = '#F5F2EB';
+  const NOC_BORDER = '#DDD8C8';
+  const NOC_INK    = '#282820';
+  const NOC_SOFT   = '#6A6456';
+  const NOC_RED    = '#C84B31';
+  const NOC_BLUE   = '#46789A';
+
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedCode(cleanCode);
@@ -52,7 +57,6 @@ const P5Renderer = memo(function P5Renderer({ code }: P5RendererProps) {
     return () => clearTimeout(timer);
   }, [cleanCode]);
 
-  // Listen for runtime error messages from the iframe sandbox
   useEffect(() => {
     const handleMsg = (e: MessageEvent) => {
       if (e.data?.type === 'p5-error') {
@@ -64,24 +68,19 @@ const P5Renderer = memo(function P5Renderer({ code }: P5RendererProps) {
     return () => window.removeEventListener('message', handleMsg);
   }, []);
 
-  // Build the sandboxed HTML document
   const buildSrcdoc = useCallback(() => {
     const isFullHtml = /<!DOCTYPE\s+html|<html[\s>]|<body[\s>]/i.test(debouncedCode);
 
     if (isFullHtml) {
       let html = debouncedCode;
-
-      // Fix the common bug where code targets <canvas id="canvas"> with canvas.parent('canvas')
-      // A <canvas> tag cannot render child canvas elements (they are treated as fallback content).
-      // Replace <canvas id="canvas"> with <div id="canvas"> so p5 attaches properly.
       html = html.replace(
         /<canvas\s+([^>]*?)id=["']canvas["']([^>]*?)>[\s\S]*?<\/canvas>/gi,
         '<div $1id="canvas"$2 style="display:flex;justify-content:center;align-items:center;width:100%;"></div>'
       );
 
-      // Ensure canvas scaling and dark theme within the full HTML
       const responsiveStyle = `
 <style id="p5-container-style">
+  html, body { background: ${NOC_BG}; }
   canvas {
     max-width: 100% !important;
     height: auto !important;
@@ -91,8 +90,8 @@ const P5Renderer = memo(function P5Renderer({ code }: P5RendererProps) {
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(9, 9, 11, 0.95);
-    color: #f87171;
+    background: rgba(248,244,235,0.97);
+    color: #C84B31;
     font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     padding: 16px;
     overflow: auto;
@@ -104,12 +103,10 @@ window.onerror = function(msg, src, line, col, err) {
   var el = document.getElementById('error-overlay');
   if (el) {
     el.style.display = 'block';
-    el.innerHTML = '<div style="color:#ef4444;font-weight:bold;margin-bottom:6px;">Runtime Error (line ' + line + ')</div>' +
-                   '<div style="color:#fca5a5;white-space:pre-wrap;">' + msg + '</div>';
+    el.innerHTML = '<div style="color:#C84B31;font-weight:bold;margin-bottom:6px;">Runtime Error (line ' + line + ')</div>' +
+                   '<div style="white-space:pre-wrap;">' + msg + '</div>';
   }
-  try {
-    window.parent.postMessage({ type: 'p5-error', error: msg, line: line }, '*');
-  } catch(e) {}
+  try { window.parent.postMessage({ type: 'p5-error', error: msg, line: line }, '*'); } catch(e) {}
   return true;
 };
 </script>
@@ -119,7 +116,6 @@ window.onerror = function(msg, src, line, col, err) {
       } else {
         html = responsiveStyle + html;
       }
-
       if (!html.includes('id="error-overlay"')) {
         if (html.includes('<body>')) {
           html = html.replace('<body>', '<body><div id="error-overlay"></div>');
@@ -127,19 +123,13 @@ window.onerror = function(msg, src, line, col, err) {
           html = '<div id="error-overlay"></div>' + html;
         }
       }
-
-      // Ensure p5 library is available if missing
       if (!html.includes('p5.min.js') && !html.includes('p5.js')) {
-        html = html.replace(
-          '<head>',
-          '<head><script src="https://cdn.jsdelivr.net/npm/p5@1.11.3/lib/p5.min.js"></script>'
-        );
+        html = html.replace('<head>', '<head><script src="https://cdn.jsdelivr.net/npm/p5@1.11.3/lib/p5.min.js"></script>');
       }
-
       return html;
     }
 
-    // Standard JavaScript p5.js sketch: wrap in custom sandbox template
+    // Standard JS sketch — wrap in NOC warm-paper sandbox
     return `<!DOCTYPE html>
 <html>
 <head>
@@ -151,7 +141,7 @@ window.onerror = function(msg, src, line, col, err) {
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: #09090b;
+    background: ${NOC_BG};
     display: flex;
     align-items: center;
     justify-content: center;
@@ -162,15 +152,13 @@ window.onerror = function(msg, src, line, col, err) {
     display: block !important;
     max-width: 100% !important;
     max-height: 100% !important;
-    border-radius: 6px;
-    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
   }
   #error-overlay {
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(9, 9, 11, 0.95);
-    color: #f87171;
+    background: rgba(245,242,235,0.97);
+    color: #C84B31;
     font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     padding: 16px;
     overflow: auto;
@@ -186,18 +174,14 @@ window.onerror = function(msg, src, line, col, err) {
   var el = document.getElementById('error-overlay');
   if (el) {
     el.style.display = 'block';
-    el.innerHTML = '<div style="color:#ef4444;font-weight:bold;margin-bottom:6px;">Runtime Error (line ' + line + ')</div>' +
-                   '<div style="color:#fca5a5;white-space:pre-wrap;">' + msg + '</div>';
+    el.innerHTML = '<div style="color:#C84B31;font-weight:bold;margin-bottom:6px;">Runtime Error (line ' + line + ')</div>' +
+                   '<div style="white-space:pre-wrap;">' + msg + '</div>';
   }
-  try {
-    window.parent.postMessage({ type: 'p5-error', error: msg, line: line }, '*');
-  } catch(e) {}
+  try { window.parent.postMessage({ type: 'p5-error', error: msg, line: line }, '*'); } catch(e) {}
   return true;
 };
 
-if (typeof p5 !== 'undefined') {
-  p5.disableFriendlyErrors = true;
-}
+if (typeof p5 !== 'undefined') { p5.disableFriendlyErrors = true; }
 
 try {
 ${debouncedCode}
@@ -205,19 +189,16 @@ ${debouncedCode}
   var el = document.getElementById('error-overlay');
   if (el) {
     el.style.display = 'block';
-    el.innerHTML = '<div style="color:#ef4444;font-weight:bold;margin-bottom:6px;">Parse / Execution Error</div>' +
-                   '<div style="color:#fca5a5;white-space:pre-wrap;">' + e.message + '</div>';
+    el.innerHTML = '<div style="color:#C84B31;font-weight:bold;margin-bottom:6px;">Parse / Execution Error</div>' +
+                   '<div style="white-space:pre-wrap;">' + e.message + '</div>';
   }
-  try {
-    window.parent.postMessage({ type: 'p5-error', error: e.message }, '*');
-  } catch(err) {}
+  try { window.parent.postMessage({ type: 'p5-error', error: e.message }, '*'); } catch(err) {}
 }
 <\/script>
 </body>
 </html>`;
   }, [debouncedCode]);
 
-  // Handle keyboard shortcuts (Esc, Space, R) when fullscreen is open
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!isFullscreen) return;
@@ -246,9 +227,7 @@ ${debouncedCode}
         (iframe.contentWindow as any).loop?.();
       }
       setIsPlaying(!isPlaying);
-    } catch {
-      /* cross-origin fallback */
-    }
+    } catch { /* cross-origin fallback */ }
   };
 
   const restart = (e?: React.MouseEvent, targetIframe?: HTMLIFrameElement | null) => {
@@ -276,67 +255,69 @@ ${debouncedCode}
   };
 
   const closeFullscreen = (e?: React.MouseEvent) => {
-    if (e) {
-      e.stopPropagation();
-      e.preventDefault();
-    }
+    if (e) { e.stopPropagation(); e.preventDefault(); }
     setIsFullscreen(false);
   };
 
-  // Render Toolbar controls
+  // NOC-themed toolbar — warm paper chrome (not dark UI)
   const renderControls = (isModal: boolean) => (
     <div
-      className="flex items-center justify-between px-3 py-2 border-b border-stone-800 bg-stone-900/90 backdrop-blur-sm select-none"
+      className="flex items-center justify-between px-3 py-2 border-b select-none"
+      style={{ background: NOC_BG, borderColor: NOC_BORDER }}
       onClick={(e) => e.stopPropagation()}
     >
+      {/* Left: traffic-light dots + label */}
       <div className="flex items-center gap-2">
         <div className="flex items-center gap-1.5">
-          <div className="w-2.5 h-2.5 rounded-full bg-rose-500/80 shadow-sm" />
-          <div className="w-2.5 h-2.5 rounded-full bg-amber-500/80 shadow-sm" />
-          <div className="w-2.5 h-2.5 rounded-full bg-emerald-500/80 shadow-sm" />
+          <div className="w-2.5 h-2.5 rounded-full" style={{ background: NOC_RED,  opacity: 0.75 }} />
+          <div className="w-2.5 h-2.5 rounded-full" style={{ background: NOC_BLUE, opacity: 0.65 }} />
+          <div className="w-2.5 h-2.5 rounded-full" style={{ background: '#64904A', opacity: 0.65 }} />
         </div>
         <div className="flex items-center gap-1.5 ml-1">
-          <Sparkles size={11} className="text-[#fa5d19]" />
-          <span className="text-[11px] font-mono text-stone-300 font-semibold tracking-wide">
-            {isModal ? 'p5.js Interactive Animation' : 'p5.js Canvas'}
+          <Sparkles size={11} style={{ color: NOC_RED }} />
+          <span className="text-[11px] font-mono font-semibold tracking-wide" style={{ color: NOC_INK }}>
+            {isModal ? 'p5.js · Nature of Code' : 'p5.js Canvas'}
           </span>
-          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-stone-800 text-stone-400 border border-stone-700/60">
+          <span
+            className="text-[9px] font-mono px-1.5 py-0.5 rounded border"
+            style={{ background: NOC_BG, borderColor: NOC_BORDER, color: NOC_SOFT }}
+          >
             60 FPS
           </span>
         </div>
       </div>
 
+      {/* Right: controls */}
       <div className="flex items-center gap-1">
-        {/* Toggle Code / Canvas View */}
+        {/* Toggle Code/Canvas */}
         <button
-          onClick={(e) => {
-            e.stopPropagation();
-            setShowCode((s) => !s);
+          onClick={(e) => { e.stopPropagation(); setShowCode((s) => !s); }}
+          className="p-1.5 rounded-lg transition-colors"
+          style={{
+            background: showCode ? `${NOC_RED}22` : 'transparent',
+            color: showCode ? NOC_RED : NOC_SOFT,
           }}
-          className={`p-1.5 rounded-lg transition-colors ${
-            showCode
-              ? 'bg-[#fa5d19]/20 text-[#fa5d19]'
-              : 'hover:bg-stone-800 text-stone-400 hover:text-stone-200'
-          }`}
           title={showCode ? 'View Animation' : 'View Code'}
         >
           <Code2 size={13} />
         </button>
 
-        {/* Copy Code */}
+        {/* Copy */}
         <button
           onClick={handleCopy}
-          className="p-1.5 rounded-lg hover:bg-stone-800 text-stone-400 hover:text-stone-200 transition-colors"
+          className="p-1.5 rounded-lg transition-colors"
+          style={{ color: NOC_SOFT }}
           title={copied ? 'Copied!' : 'Copy Code'}
         >
-          {copied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+          {copied ? <Check size={13} style={{ color: '#64904A' }} /> : <Copy size={13} />}
         </button>
 
-        {/* Play / Pause */}
+        {/* Play/Pause */}
         <button
           onClick={(e) => togglePlay(e, isModal ? modalIframeRef.current : inlineIframeRef.current)}
-          className="p-1.5 rounded-lg hover:bg-stone-800 text-stone-400 hover:text-stone-200 transition-colors"
-          title={isPlaying ? 'Pause Animation (Space)' : 'Play Animation (Space)'}
+          className="p-1.5 rounded-lg transition-colors"
+          style={{ color: NOC_SOFT }}
+          title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
         >
           {isPlaying ? <Pause size={13} /> : <Play size={13} />}
         </button>
@@ -344,13 +325,14 @@ ${debouncedCode}
         {/* Restart */}
         <button
           onClick={(e) => restart(e, isModal ? modalIframeRef.current : inlineIframeRef.current)}
-          className="p-1.5 rounded-lg hover:bg-stone-800 text-stone-400 hover:text-stone-200 transition-colors"
-          title="Restart Animation (R)"
+          className="p-1.5 rounded-lg transition-colors"
+          style={{ color: NOC_SOFT }}
+          title="Restart (R)"
         >
           <RotateCcw size={13} />
         </button>
 
-        {/* Open in Interactive Animation Studio */}
+        {/* Open in Studio (inline only) */}
         {!isModal && (
           <button
             onClick={(e) => {
@@ -363,18 +345,20 @@ ${debouncedCode}
               });
               setAnimationStudioOpen(true);
             }}
-            className="p-1.5 rounded-lg hover:bg-stone-800 text-stone-400 hover:text-[#fa5d19] transition-colors"
-            title="Open in Animation Studio (Interactive Split Window)"
+            className="p-1.5 rounded-lg transition-colors"
+            style={{ color: NOC_SOFT }}
+            title="Open in Animation Studio"
           >
             <Sliders size={13} />
           </button>
         )}
 
-        {/* Fullscreen or Close */}
+        {/* Fullscreen / Close */}
         {isModal ? (
           <button
             onClick={closeFullscreen}
-            className="p-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-300 hover:text-white transition-colors ml-1"
+            className="p-1.5 rounded-lg transition-colors ml-1"
+            style={{ background: `${NOC_RED}18`, color: NOC_RED }}
             title="Exit Fullscreen (Esc)"
           >
             <X size={14} />
@@ -382,7 +366,8 @@ ${debouncedCode}
         ) : (
           <button
             onClick={openFullscreen}
-            className="p-1.5 rounded-lg hover:bg-stone-800 text-stone-400 hover:text-[#fa5d19] transition-colors"
+            className="p-1.5 rounded-lg transition-colors"
+            style={{ color: NOC_SOFT }}
             title="Expand to Fullscreen"
           >
             <Maximize2 size={13} />
@@ -396,45 +381,51 @@ ${debouncedCode}
     <>
       {/* ── Inline Chat Component ── */}
       <div
-        className={`my-3 rounded-xl overflow-hidden border shadow-lg transition-all ${
-          hasError
-            ? 'border-red-500/40 bg-stone-950'
-            : 'border-stone-800 bg-stone-950'
-        }`}
-        style={{ width: '100%', maxWidth: '100%' }}
+        className="my-3 rounded-xl overflow-hidden shadow-sm transition-all"
+        style={{
+          width: '100%',
+          maxWidth: '100%',
+          border: `1.5px solid ${hasError ? '#C84B3155' : NOC_BORDER}`,
+          background: NOC_BG,
+        }}
       >
         {renderControls(false)}
 
-        {/* Incomplete / Generating State */}
+        {/* Generating state */}
         {!isComplete ? (
-          <div className="flex flex-col items-center justify-center p-8 text-center bg-stone-950 text-stone-300 min-h-[220px]">
-            <div className="w-10 h-10 rounded-full bg-[#fa5d19]/10 border border-[#fa5d19]/20 flex items-center justify-center text-[#fa5d19] mb-3">
-              <Sparkles className="w-5 h-5 animate-pulse" />
+          <div
+            className="flex flex-col items-center justify-center p-8 text-center min-h-[240px]"
+            style={{ background: NOC_BG }}
+          >
+            <div
+              className="w-10 h-10 rounded-full flex items-center justify-center mb-3"
+              style={{ background: '#C84B3115', border: '1px solid #C84B3130' }}
+            >
+              <Sparkles className="w-5 h-5 animate-pulse" style={{ color: '#C84B31' }} />
             </div>
-            <span className="text-xs font-mono font-medium text-stone-200">
-              Generating p5.js Animation...
+            <span className="text-xs font-mono font-medium" style={{ color: '#282820' }}>
+              Generating p5.js sketch…
             </span>
-            <span className="text-[11px] text-stone-500 mt-1">
-              Constructing simulation logic & visual frames
+            <span className="text-[11px] mt-1" style={{ color: '#6A6456' }}>
+              Constructing simulation logic &amp; visual frames
             </span>
           </div>
         ) : !showCode ? (
-          /* Inline Canvas */
-          <div className="relative w-full bg-[#09090b] overflow-hidden flex items-center justify-center min-h-[240px]">
+          /* Canvas */
+          <div
+            className="relative w-full overflow-hidden flex items-center justify-center"
+            style={{ background: NOC_BG, minHeight: '240px' }}
+          >
             <iframe
               ref={inlineIframeRef}
               srcDoc={buildSrcdoc()}
               sandbox="allow-scripts"
               title="p5.js animation"
               className="w-full border-0"
-              style={{
-                height: 260,
-                background: '#09090b',
-                display: 'block',
-              }}
+              style={{ height: 300, background: NOC_BG, display: 'block' }}
             />
 
-            {/* Quick action buttons overlay */}
+            {/* Quick-action overlay */}
             <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5">
               <button
                 onClick={(e) => {
@@ -447,38 +438,52 @@ ${debouncedCode}
                   });
                   setAnimationStudioOpen(true);
                 }}
-                className="px-2 py-1 rounded-md bg-[#fa5d19]/90 hover:bg-[#fa5d19] text-[10px] text-white font-medium shadow-md backdrop-blur-sm border border-[#fa5d19]/40 transition-all flex items-center gap-1.5"
-                title="Open interactive animation window with parameter controls"
+                className="px-2 py-1 rounded-md text-[10px] font-medium shadow-sm border transition-all flex items-center gap-1.5"
+                style={{
+                  background: '#C84B31ee',
+                  borderColor: '#C84B3155',
+                  color: '#fff',
+                }}
+                title="Open in Animation Studio"
               >
-                <Sliders size={10} />
-                Open in Studio
+                <Sliders size={10} /> Open in Studio
               </button>
               <button
                 onClick={openFullscreen}
-                className="px-2 py-1 rounded-md bg-stone-900/85 hover:bg-stone-800 text-[10px] text-stone-300 shadow-md backdrop-blur-sm border border-stone-700/60 transition-all opacity-85 hover:opacity-100 flex items-center gap-1.5"
+                className="px-2 py-1 rounded-md text-[10px] shadow-sm border transition-all flex items-center gap-1.5"
+                style={{
+                  background: `${NOC_BG}ee`,
+                  borderColor: NOC_BORDER,
+                  color: NOC_SOFT,
+                }}
               >
-                <Maximize2 size={10} className="text-[#fa5d19]" />
-                Fullscreen
+                <Maximize2 size={10} style={{ color: '#C84B31' }} /> Fullscreen
               </button>
             </div>
           </div>
         ) : (
-          /* Inline Code Inspector */
-          <div className="overflow-auto custom-scrollbar text-[11px] font-mono text-stone-300 bg-stone-950 p-3.5 max-h-[260px]">
+          /* Code inspector */
+          <div
+            className="overflow-auto text-[11px] font-mono p-3.5 max-h-[300px]"
+            style={{ background: '#F0EBE0', color: '#282820' }}
+          >
             <pre className="whitespace-pre-wrap leading-relaxed select-text">{cleanCode}</pre>
           </div>
         )}
 
-        {/* Error notification banner if any */}
+        {/* Error banner */}
         {hasError && errorMessage && (
-          <div className="px-3 py-1.5 bg-red-950/40 border-t border-red-900/50 flex items-center justify-between text-[11px] text-red-300">
+          <div
+            className="px-3 py-1.5 border-t flex items-center justify-between text-[11px]"
+            style={{ background: '#C84B3112', borderColor: '#C84B3130', color: '#C84B31' }}
+          >
             <div className="flex items-center gap-1.5 truncate mr-2">
-              <AlertCircle size={12} className="text-red-400 shrink-0" />
+              <AlertCircle size={12} className="shrink-0" />
               <span className="truncate">{errorMessage}</span>
             </div>
             <button
               onClick={(e) => restart(e, inlineIframeRef.current)}
-              className="text-[10px] underline hover:text-red-200 shrink-0"
+              className="text-[10px] underline shrink-0"
             >
               Retry
             </button>
@@ -492,30 +497,31 @@ ${debouncedCode}
           <div
             className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-6 md:p-10"
             onClick={(e) => {
-              if (e.target === e.currentTarget && backdropMouseDownRef.current) {
-                closeFullscreen(e);
-              }
+              if (e.target === e.currentTarget && backdropMouseDownRef.current) closeFullscreen(e);
               backdropMouseDownRef.current = false;
             }}
-            onMouseDown={(e) => {
-              backdropMouseDownRef.current = e.target === e.currentTarget;
-            }}
+            onMouseDown={(e) => { backdropMouseDownRef.current = e.target === e.currentTarget; }}
           >
-            {/* Backdrop: Darkened & Blurred */}
+            {/* Backdrop */}
             <div
-              className="fixed inset-0 bg-black/80 backdrop-blur-md transition-opacity -z-10"
+              className="fixed inset-0 backdrop-blur-md transition-opacity -z-10"
+              style={{ background: 'rgba(40,40,32,0.60)' }}
               aria-hidden="true"
             />
 
-            {/* Modal Dialog Card */}
+            {/* Modal card */}
             <div
-              className="relative w-full max-w-5xl h-[88vh] max-h-[900px] bg-stone-950 rounded-2xl shadow-2xl border border-stone-800 overflow-hidden flex flex-col z-10 animate-in zoom-in-95 duration-150"
+              className="relative w-full max-w-5xl h-[88vh] max-h-[900px] rounded-2xl shadow-2xl overflow-hidden flex flex-col z-10"
+              style={{ background: NOC_BG, border: `1.5px solid ${NOC_BORDER}` }}
               onClick={(e) => e.stopPropagation()}
               onMouseDown={(e) => e.stopPropagation()}
             >
               {renderControls(true)}
 
-              <div className="flex-1 relative w-full bg-[#09090b] flex items-center justify-center p-2 overflow-hidden">
+              <div
+                className="flex-1 relative w-full flex items-center justify-center p-2 overflow-hidden"
+                style={{ background: NOC_BG }}
+              >
                 {!showCode ? (
                   <iframe
                     ref={modalIframeRef}
@@ -523,34 +529,46 @@ ${debouncedCode}
                     sandbox="allow-scripts"
                     title="p5.js fullscreen animation"
                     className="w-full h-full border-0"
-                    style={{
-                      background: '#09090b',
-                      display: 'block',
-                    }}
+                    style={{ background: NOC_BG, display: 'block' }}
                   />
                 ) : (
-                  <div className="w-full h-full overflow-auto custom-scrollbar text-xs font-mono text-stone-200 bg-stone-950 p-6 select-text">
+                  <div
+                    className="w-full h-full overflow-auto text-xs font-mono p-6 select-text"
+                    style={{ background: '#F0EBE0', color: '#282820' }}
+                  >
                     <pre className="whitespace-pre-wrap leading-relaxed">{cleanCode}</pre>
                   </div>
                 )}
               </div>
 
-              {/* Modal Footer helper with keyboard hints */}
-              <div className="px-4 py-2.5 border-t border-stone-800 bg-stone-900/60 flex items-center justify-between text-[11px] text-stone-400">
+              {/* Modal footer */}
+              <div
+                className="px-4 py-2.5 border-t flex items-center justify-between text-[11px]"
+                style={{ background: NOC_BG, borderColor: NOC_BORDER, color: '#6A6456' }}
+              >
                 <div className="flex items-center gap-3">
                   <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-stone-800 border border-stone-700 text-[10px] font-mono text-stone-300">Space</kbd> Play / Pause
+                    <kbd
+                      className="px-1.5 py-0.5 rounded text-[10px] font-mono border"
+                      style={{ borderColor: NOC_BORDER, background: '#EDE8DA', color: '#282820' }}
+                    >Space</kbd>{' '}Play / Pause
                   </span>
                   <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-stone-800 border border-stone-700 text-[10px] font-mono text-stone-300">R</kbd> Restart
+                    <kbd
+                      className="px-1.5 py-0.5 rounded text-[10px] font-mono border"
+                      style={{ borderColor: NOC_BORDER, background: '#EDE8DA', color: '#282820' }}
+                    >R</kbd>{' '}Restart
                   </span>
                   <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-stone-800 border border-stone-700 text-[10px] font-mono text-stone-300">Esc</kbd> Exit
+                    <kbd
+                      className="px-1.5 py-0.5 rounded text-[10px] font-mono border"
+                      style={{ borderColor: NOC_BORDER, background: '#EDE8DA', color: '#282820' }}
+                    >Esc</kbd>{' '}Exit
                   </span>
                 </div>
-                <div className="flex items-center gap-1 text-[#fa5d19] font-mono text-[10px]">
+                <div className="flex items-center gap-1 font-mono text-[10px]" style={{ color: NOC_RED }}>
                   <Sparkles size={11} />
-                  <span>Interactive Simulation Canvas</span>
+                  <span>Nature of Code · p5.js</span>
                 </div>
               </div>
             </div>

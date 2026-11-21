@@ -83,9 +83,11 @@ flowchart TD
 
 ```mermaid
 stateDiagram-v2
-    [*] --> CheckStatus: Select Document / App Load
-    CheckStatus --> Unindexed: GET /api/books/{id}/index-status -> 404 / NOT_INDEXED / UPLOADED
-    CheckStatus --> Processing: status == PROCESSING
+    [*] --> BulkPrefetch: Dashboard Landing / App Load
+    BulkPrefetch --> SyncLocalStatuses: GET /api/books/index-statuses (Map all books)
+    SyncLocalStatuses --> CheckStatus: Select Document
+    CheckStatus --> Unindexed: Status is null / NOT_INDEXED / UPLOADED
+    CheckStatus --> Processing: status == PROCESSING (Auto-resume polling)
     CheckStatus --> Indexed: status == INDEXED (ChromaDB vectors verified)
     CheckStatus --> Failed: status == FAILED
 
@@ -240,9 +242,10 @@ sequenceDiagram
     end
 
     RootAgent-->>Runner: Stream cohesive response (Explanation + ```p5js``` block)
-    Runner-->>AgentOrchestrator: Yield event stream (partial chunks)
-    AgentOrchestrator-->>Controller: Yield SSE chunks (data: {"chunk": "..."})
-    Controller-->>UI: Live-stream text & code
+    Runner-->>AgentOrchestrator: Yield event stream (partial chunks, thoughts, tool actions)
+    AgentOrchestrator-->>Controller: Yield SSE events (status, thought, chunk, done)
+    Controller-->>UI: Live-stream events (data: {"status": "..."}, {"thought": "..."}, {"chunk": "..."})
+    UI->>UI: ThoughtAccordion renders live brain indicator, status notifications & expandable thought stream
     UI->>UI: P5Renderer debounces stream, mounts sandbox iframe (#09090b), renders 60fps sketch with transport/copy/fullscreen controls
     opt User clicks "Open in Animation Studio ↗"
         UI->>Store: setActiveAnimation({ code, title, groundedPage, sourceDocId }) + setAnimationStudioOpen(true)

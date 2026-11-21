@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, Dict
 from fastapi import HTTPException, UploadFile, Response, status
 from sqlalchemy.orm import Session
 
@@ -415,6 +415,72 @@ async def get_book_index_status_controller(
 
     return DocumentProcessingResponse.model_validate(proc_rec)
 
+
+async def get_all_books_index_status_controller(
+    auth_data: tuple[User, str],
+    db: Session,
+) -> Dict[str, DocumentProcessingResponse]:
+    """
+    Returns a mapping of document_id/google_drive_file_id -> DocumentProcessingResponse
+    for all documents belonging to the authenticated user.
+    Allows frontend to instantly know which books are indexed upon dashboard load.
+    """
+    schema_user, _ = auth_data
+    db_user = _get_or_create_db_user(db, schema_user)
+
+    docs = db.query(Document).filter(Document.user_id == db_user.id).all()
+    if not docs:
+        return {}
+
+    doc_ids = [d.id for d in docs]
+    proc_records = db.query(DocumentProcessing).filter(
+        DocumentProcessing.document_id.in_(doc_ids)
+    ).all()
+    proc_by_doc_id = {p.document_id: p for p in proc_records}
+
+    result: Dict[str, DocumentProcessingResponse] = {}
+    db_updated = False
+
+    for doc in docs:
+        proc_rec = proc_by_doc_id.get(doc.id)
+        if not proc_rec:
+            status_resp = DocumentProcessingResponse(
+                id=str(uuid.uuid4()),
+                document_id=doc.id,
+                status=doc.status,
+                total_pages=0,
+                total_chunks=0,
+                processed_chunks=0,
+                error_message=None,
+            )
+        else:
+            # Health & Integrity check for INDEXED documents
+            if proc_rec.status == DocumentStatus.INDEXED or doc.status == DocumentStatus.INDEXED:
+                chunk_count = vector_store_service.count_chunks_for_document(document_id=doc.id, user_id=db_user.id)
+                if chunk_count == 0:
+                    proc_rec.status = DocumentStatus.FAILED
+                    proc_rec.error_message = "Vector index is missing from database. Please click Re-index."
+                    proc_rec.processed_chunks = 0
+                    doc.status = DocumentStatus.FAILED
+                    db_updated = True
+                elif proc_rec.processed_chunks != chunk_count:
+                    proc_rec.processed_chunks = chunk_count
+                    db_updated = True
+
+            status_resp = DocumentProcessingResponse.model_validate(proc_rec)
+
+        # Index by both internal doc.id and google_drive_file_id for seamless lookup
+        result[doc.id] = status_resp
+        if doc.google_drive_file_id:
+            result[doc.google_drive_file_id] = status_resp
+
+    if db_updated:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+
+    return result
 
 
 async def get_book_markdown_controller(

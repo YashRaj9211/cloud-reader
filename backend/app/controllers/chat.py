@@ -228,6 +228,10 @@ async def send_chat_message_controller(
             ):
                 if data["type"] == "chunk":
                     yield f"data: {json.dumps({'chunk': data['text']})}\n\n"
+                elif data["type"] == "thought":
+                    yield f"data: {json.dumps({'thought': data['text']})}\n\n"
+                elif data["type"] == "status":
+                    yield f"data: {json.dumps({'status': data['status']})}\n\n"
                 elif data["type"] == "done":
                     # 3. Save assistant message to PostgreSQL with connection drop resilience
                     # Note: Long streaming turns (e.g. Playwright PDF rendering) can cause serverless

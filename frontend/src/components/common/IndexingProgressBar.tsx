@@ -1,7 +1,7 @@
 import React from 'react';
 import { Sparkles, AlertCircle, RefreshCw } from 'lucide-react';
 import { DocumentProcessingResponse } from '../../types';
-import { BookAsciiIcon } from '../ui/BookLoader';
+import { Spinner } from '../ui/Spinner';
 
 export interface IndexingProgressBarProps {
   status?: DocumentProcessingResponse;
@@ -36,7 +36,7 @@ export const IndexingProgressBar: React.FC<IndexingProgressBarProps> = ({
 
     return (
       <div className="flex items-center gap-2 text-xs bg-[#fa5d19]/10 border border-[#fa5d19]/25 text-[#fa5d19] px-2.5 py-1 rounded-full">
-        <BookAsciiIcon size={16} animated color="brand" />
+        <Spinner size="sm" />
         <span className="font-semibold">Indexing {percent}%</span>
         <div className="w-12 bg-[#fa5d19]/20 h-1.5 rounded-full overflow-hidden">
           <div

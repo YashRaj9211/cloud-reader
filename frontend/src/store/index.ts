@@ -26,6 +26,7 @@ import {
   deleteDirectory as apiDeleteDirectory,
   fetchBookBytes,
   fetchBookIndexStatus,
+  fetchBulkIndexStatuses,
   fetchBookMarkdown,
   fetchChatSession,
   fetchChatSessions,
@@ -143,6 +144,7 @@ export interface AppState {
   // ── Indexing & Pipeline State ──
   indexingStatus: Record<string, DocumentProcessingResponse>;
   pollingTimers: Record<string, number>;
+  loadAllIndexingStatuses: () => Promise<void>;
   startIndexing: (bookId: string) => Promise<void>;
   unindexBook: (bookId: string) => Promise<void>;
   pollIndexingStatus: (bookId: string) => Promise<void>;
@@ -230,8 +232,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const authStatus = await checkAuthSession();
       if (authStatus.authenticated && authStatus.user) {
         set({ user: authStatus.user, needsAuth: false });
-        // Auto-load library, folders, notes & chat sessions on successful auth
+        // Auto-load library, indexing statuses, folders, notes & chat sessions on successful auth
         get().loadLibrary();
+        get().loadAllIndexingStatuses();
         get().loadFolders();
         get().loadDriveNotes();
         get().loadChatSessions();
@@ -379,6 +382,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         syncData,
         syncFileId: data.syncFileId || null,
       });
+
+      // Load all indexing statuses concurrently
+      get().loadAllIndexingStatuses();
 
       if (books.length > 0 && !get().activeBookId) {
         const sorted = [...books].sort((a, b) => {
@@ -659,6 +665,29 @@ export const useAppStore = create<AppState>((set, get) => ({
   indexingStatus: {},
   pollingTimers: {},
 
+  loadAllIndexingStatuses: async () => {
+    try {
+      const statuses = await fetchBulkIndexStatuses();
+      if (!statuses) return;
+
+      set((state) => ({
+        indexingStatus: {
+          ...state.indexingStatus,
+          ...statuses,
+        },
+      }));
+
+      // Check for any books currently processing and ensure polling is running
+      Object.entries(statuses).forEach(([id, status]) => {
+        if (status.status === 'PROCESSING' && !get().pollingTimers[id]) {
+          get().pollIndexingStatus(id);
+        }
+      });
+    } catch (err) {
+      console.warn('Failed to pre-fetch bulk indexing statuses:', err);
+    }
+  },
+
   startIndexing: async (bookId: string) => {
     try {
       // Optimistic status update
@@ -868,7 +897,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         };
       });
     } catch (err) {
-      alert(`Delete session failed: ${getApiErrorMessage(err)}`);
+      console.error('Delete session failed:', err);
+      set({ chatError: `Delete session failed: ${getApiErrorMessage(err)}` });
     }
   },
 
@@ -885,7 +915,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             : state.activeSession,
       }));
     } catch (err) {
-      alert(`Rename session failed: ${getApiErrorMessage(err)}`);
+      console.error('Rename session failed:', err);
+      set({ chatError: `Rename session failed: ${getApiErrorMessage(err)}` });
     }
   },
 
@@ -943,7 +974,35 @@ export const useAppStore = create<AppState>((set, get) => ({
             if (!state.activeSession) return state;
             const msgs = state.activeSession.messages || [];
             const updatedMsgs = msgs.map((m) =>
-              m.id === tempAssistantMsgId ? { ...m, content: m.content + payload.chunk } : m
+              m.id === tempAssistantMsgId ? { ...m, content: m.content + payload.chunk, status: undefined } : m
+            );
+            return {
+              activeSession: {
+                ...state.activeSession,
+                messages: updatedMsgs,
+              },
+            };
+          });
+        } else if (payload.thought) {
+          set((state) => {
+            if (!state.activeSession) return state;
+            const msgs = state.activeSession.messages || [];
+            const updatedMsgs = msgs.map((m) =>
+              m.id === tempAssistantMsgId ? { ...m, thought: (m.thought || '') + payload.thought } : m
+            );
+            return {
+              activeSession: {
+                ...state.activeSession,
+                messages: updatedMsgs,
+              },
+            };
+          });
+        } else if (payload.status) {
+          set((state) => {
+            if (!state.activeSession) return state;
+            const msgs = state.activeSession.messages || [];
+            const updatedMsgs = msgs.map((m) =>
+              m.id === tempAssistantMsgId ? { ...m, status: payload.status } : m
             );
             return {
               activeSession: {
@@ -953,10 +1012,11 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
           });
         } else if (payload.assistant_message) {
-          // Final payload
+          // Final payload - preserve accumulated thought if present
           set((state) => {
             if (!state.activeSession) return state;
             const msgs = state.activeSession.messages || [];
+            const tempAssistant = msgs.find((m) => m.id === tempAssistantMsgId);
             const filtered = msgs.filter(
               (m) => m.id !== tempAssistantMsgId && m.id !== tempUserMsgId
             );
@@ -968,6 +1028,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                   payload.user_message || tempUserMsg,
                   {
                     ...payload.assistant_message,
+                    thought: tempAssistant?.thought,
                     sources: payload.sources,
                     generated_pdf: payload.generated_pdf,
                   },

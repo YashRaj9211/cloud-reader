@@ -13,6 +13,15 @@ module.exports = {
         ENABLE_IN_APP_PIPELINE_WORKERS: "true",
         APP_ENV: "production"
       }
+    },
+    {
+      name: "cloud-pdf-reader-tunnel",
+      script: "cloudflared",
+      args: "tunnel run cloud-pdf-reader-tunnel",
+      cwd: "./",
+      interpreter: "none",
+      watch: false,
+      autorestart: true
     }
   ]
 };
