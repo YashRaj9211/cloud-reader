@@ -6,9 +6,10 @@ and PostgreSQL rehydration across the root agent and specialized sub-agents.
 """
 
 import logging
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from google.adk.agents import BaseAgent
+from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.events import Event
 from google.adk.memory import InMemoryMemoryService
 from google.adk.runners import Runner
@@ -134,9 +135,13 @@ class ADKAgentOrchestrator:
                     .order_by(ChatMessage.created_at.asc())
                     .all()
                 )
+                # The message of this turn is already saved, and the runner adds it itself
+                if prior_messages and prior_messages[-1].role == MessageRole.USER:
+                    prior_messages.pop()
                 for msg in prior_messages:
                     role = "user" if msg.role == MessageRole.USER else "model"
                     evt = Event(
+                        author="user" if role == "user" else self._root_agent.name,
                         content=types.Content(
                             role=role,
                             parts=[types.Part.from_text(text=msg.content)],
@@ -144,17 +149,25 @@ class ADKAgentOrchestrator:
                     )
                     await self._session_service.append_event(session=adk_session, event=evt)
 
-        # Keep state parameters synchronized for the current turn
-        adk_session.state["user_id"] = user_id
-        adk_session.state["scope_type"] = scope_type
-        adk_session.state["scope_id"] = scope_id or ""
-        adk_session.state["last_sources"] = []
-        if access_token:
-            adk_session.state["access_token"] = access_token
-        if document_name:
-            adk_session.state["document_name"] = document_name
-
         return adk_session
+
+    @staticmethod
+    def _turn_state(
+        session: ChatSession, user_id: str, access_token: Optional[str], document_name: Optional[str]
+    ) -> Dict[str, Any]:
+        """
+        Session state for one turn. It has to go through run_async(state_delta=...):
+        get_session() returns a copy, so assigning to its state changes nothing.
+        """
+        return {
+            "user_id": user_id,
+            "scope_type": session.scope_type.value,
+            "scope_id": session.scope_id or "",
+            "access_token": access_token or "",
+            "document_name": document_name or "",
+            "last_sources": [],
+            "generated_pdf": None,
+        }
 
     async def execute_turn(
         self,
@@ -172,7 +185,7 @@ class ADKAgentOrchestrator:
         3. Collects response parts and extracts source citations.
         4. Updates long-term memory with completed turn.
         """
-        adk_session = await self.get_or_create_session(
+        await self.get_or_create_session(
             session_id=session.id,
             user_id=user_id,
             scope_type=session.scope_type.value,
@@ -191,6 +204,7 @@ class ADKAgentOrchestrator:
                 role="user",
                 parts=[types.Part.from_text(text=user_message)],
             ),
+            state_delta=self._turn_state(session, user_id, access_token, document_name),
         ):
             if event.is_final_response() and event.content and event.content.parts:
                 for part in event.content.parts:
@@ -203,7 +217,7 @@ class ADKAgentOrchestrator:
             user_id=user_id,
             session_id=session.id,
         )
-        raw_sources = updated_session.state.get("last_sources", [])
+        raw_sources = updated_session.state.get("last_sources") or []
         citations = [SourceCitation(**src) for src in raw_sources]
 
         assistant_text = "".join(assistant_parts).strip()
@@ -232,7 +246,7 @@ class ADKAgentOrchestrator:
         1. Yields JSON chunks containing text as they are generated.
         2. Yields a final JSON chunk containing the full text and citations.
         """
-        adk_session = await self.get_or_create_session(
+        await self.get_or_create_session(
             session_id=session.id,
             user_id=user_id,
             scope_type=session.scope_type.value,
@@ -243,6 +257,7 @@ class ADKAgentOrchestrator:
         )
 
         assistant_parts: List[str] = []
+        streamed = False
 
         async for event in self.runner.run_async(
             user_id=user_id,
@@ -251,6 +266,8 @@ class ADKAgentOrchestrator:
                 role="user",
                 parts=[types.Part.from_text(text=user_message)],
             ),
+            state_delta=self._turn_state(session, user_id, access_token, document_name),
+            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
         ):
             # Check for tool / agent actions to provide real-time status to the user
             try:
@@ -272,7 +289,7 @@ class ADKAgentOrchestrator:
                 logger.debug("Error inspecting event function calls: %s", e)
 
             # Stream partial chunks and thoughts as they arrive
-            if event.is_partial_response() and event.content and event.content.parts:
+            if event.partial and event.content and event.content.parts:
                 for part in event.content.parts:
                     # Model thinking / reasoning part
                     if getattr(part, "thought", False):
@@ -280,6 +297,7 @@ class ADKAgentOrchestrator:
                         if text_val:
                             yield {"type": "thought", "text": text_val}
                     elif getattr(part, "text", None):
+                        streamed = True
                         yield {"type": "chunk", "text": part.text}
 
             # Collect the final complete response text for memory and the final payload
@@ -289,6 +307,9 @@ class ADKAgentOrchestrator:
                         continue
                     if getattr(part, "text", None):
                         assistant_parts.append(part.text)
+                        if not streamed:  # the model answered without streaming
+                            yield {"type": "chunk", "text": part.text}
+                streamed = False
 
         # Retrieve updated sources from state
         updated_session = await self._session_service.get_session(
@@ -296,16 +317,11 @@ class ADKAgentOrchestrator:
             user_id=user_id,
             session_id=session.id,
         )
-        raw_sources = updated_session.state.get("last_sources", [])
+        raw_sources = updated_session.state.get("last_sources") or []
         citations = [SourceCitation(**src) for src in raw_sources]
 
         # Extract any in-memory generated PDF to forward to client
         generated_pdf = updated_session.state.get("generated_pdf")
-        if "generated_pdf" in updated_session.state:
-            try:
-                del updated_session.state["generated_pdf"]
-            except Exception:
-                pass
 
         assistant_text = "".join(assistant_parts).strip()
         if not assistant_text:

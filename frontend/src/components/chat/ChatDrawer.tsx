@@ -1,29 +1,13 @@
 import React, { useState, useRef, useEffect } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import {
-  X,
-  Plus,
-  Send,
-  Sparkles,
-  Layers,
-  FileText,
-  Folder,
-  Globe,
-  Trash2,
-  Edit2,
-  Check,
-  History,
-  MessageSquare,
-  Search,
-  ChevronDown,
-  Clock,
-  Sparkle,
-  SlidersHorizontal,
-  Bot,
-} from "lucide-react";
+import { motion } from "motion/react";
+import { X, Plus, Trash2, Check, History, Search, ChevronDown, ArrowUp } from "lucide-react";
 import { useAppStore } from "../../store";
+import { useShallow } from 'zustand/react/shallow';
 import { ScopeType } from "../../types";
-import { ChatMessageList } from "./ChatMessageList";
+import { title } from "../library/shared";
+import AssetSlot from "../library/AssetSlot";
+import { AI_OFF } from "../ConnectionNotice";
+import { ChatMessageList, SUGGESTIONS } from "./ChatMessageList";
 
 export const ChatDrawer: React.FC = () => {
   const {
@@ -48,7 +32,9 @@ export const ChatDrawer: React.FC = () => {
     setChatScope,
     changePage,
     selectBook,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({ chatOpen: s.chatOpen, setChatOpen: s.setChatOpen, chatSessions: s.chatSessions, activeSession: s.activeSession, activeSessionId: s.activeSessionId, chatLoading: s.chatLoading, chatError: s.chatError, chatScope: s.chatScope, books: s.books, folders: s.folders, activeBookId: s.activeBookId, activeFolderId: s.activeFolderId, loadChatSessions: s.loadChatSessions, createSession: s.createSession, selectSession: s.selectSession, deleteSession: s.deleteSession, renameSession: s.renameSession, sendMessage: s.sendMessage, setChatScope: s.setChatScope, changePage: s.changePage, selectBook: s.selectBook })),
+  );
 
   const [inputMessage, setInputMessage] = useState("");
   const [editingTitle, setEditingTitle] = useState<string | null>(null);
@@ -117,6 +103,8 @@ export const ChatDrawer: React.FC = () => {
     createSession(`Chat: ${scopeLabel}`, type, id);
   };
 
+  const isOff = useAppStore((s) => s.connection !== "server");
+
   if (!chatOpen) return null;
 
   const currentBook = books.find((b) => b.id === activeBookId);
@@ -125,382 +113,282 @@ export const ChatDrawer: React.FC = () => {
     s.title.toLowerCase().includes(historySearchQuery.toLowerCase()),
   );
 
+  const iconBtn =
+    "w-10 h-10 shrink-0 rounded-full grid place-items-center text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-black/[.05] dark:hover:bg-white/10 cursor-pointer transition-colors";
+  const scopeLabel =
+    chatScope.type === "DOCUMENT"
+      ? currentBook
+        ? title(currentBook)
+        : "This document"
+      : chatScope.type === "FOLDER"
+        ? folders.find((f) => f.id === chatScope.id)?.name || "This folder"
+        : "Whole library";
+  const saveTitle = () => {
+    if (activeSessionId && newTitleVal.trim()) renameSession(activeSessionId, newTitleVal.trim());
+    setEditingTitle(null);
+  };
+  const hasMessages = !!activeSession?.messages?.length;
+  const suggest = (prompt: string) => {
+    setInputMessage(prompt);
+    textareaRef.current?.focus();
+  };
+
   return (
-    <AnimatePresence>
-      <motion.aside
-        initial={{ x: "100%", opacity: 0 }}
-        animate={{ x: 0, opacity: 1 }}
-        exit={{ x: "100%", opacity: 0 }}
-        transition={{ type: "spring", damping: 28, stiffness: 300 }}
-        className="fixed inset-y-0 right-0 z-40 w-full sm:w-[460px] bg-white dark:bg-[#121214] border-l border-stone-200/80 dark:border-stone-800 shadow-2xl flex flex-col overflow-hidden select-text"
-      >
-        {/* Top Header */}
-        <div className="px-4 py-3 border-b border-stone-200/80 dark:border-stone-800/80 flex items-center justify-between gap-2 bg-stone-50/80 dark:bg-[#161619] backdrop-blur-md">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              onClick={() => setHistorySidebarOpen(!historySidebarOpen)}
-              className={`p-1.5 rounded-lg transition-colors cursor-pointer relative ${
-                historySidebarOpen
-                  ? "bg-[#fa5d19]/15 text-[#fa5d19]"
-                  : "text-stone-500 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-100 hover:bg-stone-200/60 dark:hover:bg-stone-800"
-              }`}
-              title="Chat History"
+    <motion.aside
+      aria-label="AI chat"
+      initial={{ x: "100%" }}
+      animate={{ x: 0 }}
+      transition={{ type: "spring", damping: 32, stiffness: 320 }}
+      className="fixed inset-y-0 right-0 z-40 w-full sm:w-[460px] pr-[var(--safe-right)] bg-[var(--surface)] text-[var(--text)] border-l border-[var(--line)] shadow-[0_0_60px_-20px_rgba(0,0,0,.45)] flex flex-col overflow-hidden select-text"
+    >
+      {/* Title and actions */}
+      <div className="h-[calc(3.5rem+var(--safe-top))] pt-[var(--safe-top)] pl-5 pr-2 flex items-center gap-1 shrink-0">
+        <div className="min-w-0 flex-1">
+          {editingTitle !== null ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                saveTitle();
+              }}
+              className="flex items-center gap-1"
             >
-              <History className="w-4 h-4" />
-              {chatSessions.length > 0 && (
-                <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#fa5d19] text-white text-[9px] font-bold flex items-center justify-center">
-                  {chatSessions.length > 99 ? "99+" : chatSessions.length}
-                </span>
-              )}
+              <input
+                type="text"
+                aria-label="Chat name"
+                value={newTitleVal}
+                onChange={(e) => setNewTitleVal(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Escape") return;
+                  e.stopPropagation();
+                  setEditingTitle(null);
+                }}
+                className="flex-1 min-w-0 h-9 -ml-3 px-3 rounded-full bg-black/[.05] dark:bg-white/[.07] text-[15px] outline-none focus:ring-2 ring-[var(--text)]"
+                autoFocus
+              />
+              <button type="submit" aria-label="Save name" className={iconBtn}>
+                <Check size={18} />
+              </button>
+            </form>
+          ) : activeSession ? (
+            <button
+              onClick={() => {
+                setEditingTitle(activeSession.id);
+                setNewTitleVal(activeSession.title);
+              }}
+              title="Rename this chat"
+              className="block max-w-full truncate text-left text-[17px] font-semibold tracking-[-0.01em] cursor-pointer"
+            >
+              {activeSession.title}
             </button>
+          ) : (
+            <h2 className="text-[17px] font-semibold tracking-[-0.01em]">Ask your documents</h2>
+          )}
+        </div>
+        {!isOff && (<>
+        <button
+          onClick={() => createSession("New Chat", chatScope.type, chatScope.id)}
+          className={iconBtn}
+          aria-label="New chat"
+          title="New chat"
+        >
+          <Plus size={19} />
+        </button>
+        <button
+          onClick={() => setHistorySidebarOpen(!historySidebarOpen)}
+          className={`${iconBtn} ${historySidebarOpen ? "bg-black/[.07] dark:bg-white/15 !text-[var(--text)]" : ""}`}
+          aria-label="Chat history"
+          aria-expanded={historySidebarOpen}
+          title="Chat history"
+        >
+          <History size={18} />
+        </button>
+        </>)}
+        <button onClick={() => setChatOpen(false)} className={iconBtn} aria-label="Close chat" title="Close chat">
+          <X size={19} />
+        </button>
+      </div>
 
-            <div className="min-w-0">
-              {editingTitle !== null ? (
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={newTitleVal}
-                    onChange={(e) => setNewTitleVal(e.target.value)}
-                    className="text-xs px-2 py-0.5 rounded border border-[#fa5d19] bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 focus:outline-none"
-                    autoFocus
-                  />
-                  <button
-                    onClick={() => {
-                      if (activeSessionId && newTitleVal.trim()) {
-                        renameSession(activeSessionId, newTitleVal.trim());
-                      }
-                      setEditingTitle(null);
-                    }}
-                    className="text-emerald-500 hover:text-emerald-600 p-0.5"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5">
-                  <h3
-                    onClick={() => {
-                      if (activeSession) {
-                        setEditingTitle(activeSession.id);
-                        setNewTitleVal(activeSession.title);
-                      }
-                    }}
-                    className="font-semibold text-xs sm:text-sm text-stone-900 dark:text-stone-100 truncate cursor-pointer hover:text-[#fa5d19] transition-colors"
-                    title="Click to rename"
-                  >
-                    {activeSession?.title || "AI Copilot"}
-                  </h3>
-                  {activeSession && (
-                    <button
-                      onClick={() => {
-                        setEditingTitle(activeSession.id);
-                        setNewTitleVal(activeSession.title);
-                      }}
-                      className="text-stone-400 hover:text-stone-600 dark:hover:text-stone-300 p-0.5 opacity-60 hover:opacity-100 transition-opacity"
-                    >
-                      <Edit2 className="w-2.5 h-2.5" />
-                    </button>
-                  )}
-                </div>
-              )}
-              <div className="flex items-center gap-1.5 text-[11px] text-stone-400 dark:text-stone-500">
-                <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                <span>Grounded RAG Assistant</span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              onClick={() =>
-                createSession("New Chat", chatScope.type, chatScope.id)
-              }
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#fa5d19]/10 text-[#fa5d19] hover:bg-[#fa5d19]/20 transition-all flex items-center gap-1 cursor-pointer"
-              title="Start a new chat session"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">New Chat</span>
-            </button>
-            <button
-              onClick={() => setChatOpen(false)}
-              className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 hover:bg-stone-200/60 dark:hover:bg-stone-800 transition-colors"
-              title="Close chat"
-            >
-              <X className="w-4 h-4" />
-            </button>
+      {isOff ? (
+        <div className="flex-1 min-h-0 overflow-y-auto grid place-items-center px-6 pb-[var(--safe-bottom)] text-center">
+          <div className="max-w-xs flex flex-col items-center">
+            <AssetSlot file="chat-empty.webp" className="w-44 h-44 mb-4 opacity-80" />
+            <p className="font-display font-semibold text-[26px] leading-tight tracking-[-0.03em]">Taking a break</p>
+            <p className="mt-2 text-[16px] leading-relaxed text-[var(--text-muted)]">{AI_OFF}</p>
           </div>
         </div>
+      ) : (<>
+      {/* What the answers may draw on */}
+      <div className="px-5 pb-3 border-b border-[var(--line)] shrink-0 flex items-center gap-2 text-[14px] text-[var(--text-muted)]">
+        <span className="shrink-0">Answers from</span>
+        <div className="relative min-w-0">
+          <button
+            onClick={() => setScopeDropdownOpen(!scopeDropdownOpen)}
+            aria-expanded={scopeDropdownOpen}
+            className="h-8 max-w-full inline-flex items-center gap-1.5 rounded-full bg-black/[.05] dark:bg-white/10 hover:bg-black/[.09] dark:hover:bg-white/15 pl-3.5 pr-2.5 font-medium text-[var(--text)] cursor-pointer transition-colors"
+          >
+            <span className="truncate">{scopeLabel}</span>
+            <ChevronDown size={15} className="shrink-0 opacity-60" />
+          </button>
+          {scopeDropdownOpen && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={() => setScopeDropdownOpen(false)} />
+              <div className="absolute left-0 top-[calc(100%+6px)] w-72 max-w-[calc(100vw-7rem)] z-50 rounded-2xl bg-[var(--surface)] border border-black/5 dark:border-white/10 shadow-[0_12px_40px_-12px_rgba(0,0,0,.3)] p-1.5">
+                <ScopeItem
+                  label="Whole library"
+                  hint="Every document that is AI ready"
+                  active={chatScope.type === "ALL"}
+                  onClick={() => handleScopeChange("ALL")}
+                />
+                <ScopeItem
+                  label="This document"
+                  hint={currentBook ? title(currentBook) : "Open a document first"}
+                  active={chatScope.type === "DOCUMENT"}
+                  disabled={!activeBookId}
+                  onClick={() => handleScopeChange("DOCUMENT")}
+                />
+              </div>
+            </>
+          )}
+        </div>
+      </div>
 
-        {/* Sliding History Sidebar Overlay */}
-        <AnimatePresence>
-          {historySidebarOpen && (
-            <motion.div
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: "auto", opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              transition={{ duration: 0.2 }}
-              className="border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-[#161619] overflow-hidden"
-            >
-              <div className="p-3 space-y-2 max-h-64 flex flex-col">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-stone-400 dark:text-stone-500">
-                    Chat History ({chatSessions.length})
-                  </span>
+      {chatError && (
+        <div role="alert" className="mx-4 mt-3 rounded-2xl bg-[#E2433B]/10 text-[#a52a22] dark:text-[#ff9b94] text-[14px] pl-4 pr-1.5 py-1.5 flex justify-between items-center gap-2">
+          <span>{chatError}</span>
+          <button onClick={() => useAppStore.setState({ chatError: null })} aria-label="Dismiss" className="w-9 h-9 shrink-0 rounded-full grid place-items-center cursor-pointer">
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {historySidebarOpen ? (
+        <div className="flex-1 min-h-0 flex flex-col">
+          {chatSessions.length > 6 && (
+            <div className="relative mx-4 mt-4">
+              <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                aria-label="Search chats"
+                placeholder="Search chats"
+                value={historySearchQuery}
+                onChange={(e) => setHistorySearchQuery(e.target.value)}
+                className="w-full h-10 rounded-full bg-black/[.05] dark:bg-white/[.07] pl-10 pr-4 text-[14px] placeholder:text-[var(--text-muted)] outline-none focus:ring-2 ring-[var(--text)]"
+              />
+            </div>
+          )}
+          <div className="flex-1 overflow-y-auto custom-scrollbar p-2.5">
+            {filteredSessions.length === 0 ? (
+              <p className="py-10 text-center text-[15px] text-[var(--text-muted)]">
+                {historySearchQuery ? "No chat matches your search." : "No earlier chats."}
+              </p>
+            ) : (
+              filteredSessions.map((s) => (
+                <div
+                  key={s.id}
+                  className={`flex items-center rounded-2xl transition-colors ${
+                    s.id === activeSessionId ? "bg-black/[.06] dark:bg-white/10" : "hover:bg-black/[.035] dark:hover:bg-white/[.05]"
+                  }`}
+                >
                   <button
-                    onClick={() =>
-                      createSession("New Chat", chatScope.type, chatScope.id)
-                    }
-                    className="text-[11px] text-[#fa5d19] hover:underline flex items-center gap-1 font-medium"
+                    onClick={() => {
+                      selectSession(s.id);
+                      setHistorySidebarOpen(false);
+                    }}
+                    className="flex-1 min-w-0 px-3 py-2.5 text-left cursor-pointer"
                   >
-                    <Plus className="w-3 h-3" /> New
+                    <span className="block truncate text-[15px]">{s.title}</span>
+                    {s.created_at && (
+                      <span className="block text-[13px] text-[var(--text-muted)]">
+                        {new Date(s.created_at).toLocaleDateString(undefined, { day: "numeric", month: "long" })}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    onClick={() => deleteSession(s.id)}
+                    className={`${iconBtn} mr-1 hover:!text-[#c62f27] dark:hover:!text-[#ff8a82]`}
+                    aria-label={`Delete chat ${s.title}`}
+                    title="Delete chat"
+                  >
+                    <Trash2 size={16} />
                   </button>
                 </div>
-
-                {/* History Search Box */}
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-stone-400" />
-                  <input
-                    type="text"
-                    placeholder="Search past conversations..."
-                    value={historySearchQuery}
-                    onChange={(e) => setHistorySearchQuery(e.target.value)}
-                    className="w-full pl-8 pr-3 py-1.5 rounded-lg text-xs bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700/80 text-stone-800 dark:text-stone-200 placeholder-stone-400 focus:outline-none focus:border-[#fa5d19]"
-                  />
-                </div>
-
-                {/* History Items List */}
-                <div className="overflow-y-auto space-y-1 flex-1 pr-1 custom-scrollbar">
-                  {filteredSessions.length === 0 ? (
-                    <div className="text-center py-4 text-xs text-stone-400">
-                      {historySearchQuery
-                        ? "No matching chats found."
-                        : "No conversations yet."}
-                    </div>
-                  ) : (
-                    filteredSessions.map((s) => {
-                      const isActive = s.id === activeSessionId;
-                      const dateStr = s.created_at
-                        ? new Date(s.created_at).toLocaleDateString(undefined, {
-                            month: "short",
-                            day: "numeric",
-                          })
-                        : "";
-
-                      return (
-                        <div
-                          key={s.id}
-                          onClick={() => {
-                            selectSession(s.id);
-                            setHistorySidebarOpen(false);
-                          }}
-                          className={`group flex items-center justify-between px-2.5 py-2 rounded-lg text-xs cursor-pointer transition-all ${
-                            isActive
-                              ? "bg-[#fa5d19]/15 text-[#fa5d19] font-medium"
-                              : "text-stone-700 dark:text-stone-300 hover:bg-stone-200/50 dark:hover:bg-stone-800/60"
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0 flex-1">
-                            <MessageSquare
-                              className={`w-3.5 h-3.5 shrink-0 ${isActive ? "text-[#fa5d19]" : "text-stone-400"}`}
-                            />
-                            <span className="truncate">{s.title}</span>
-                          </div>
-
-                          <div className="flex items-center gap-1 shrink-0 ml-2">
-                            {dateStr && (
-                              <span className="text-[10px] text-stone-400 dark:text-stone-500 font-mono">
-                                {dateStr}
-                              </span>
-                            )}
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                deleteSession(s.id);
-                              }}
-                              className="opacity-0 group-hover:opacity-100 p-1 rounded hover:text-rose-500 text-stone-400 transition-opacity"
-                              title="Delete conversation"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        {/* Scope Selector Sub-bar */}
-        <div className="px-4 py-2 bg-stone-100/70 dark:bg-[#141416] border-b border-stone-200/80 dark:border-stone-800 flex items-center justify-between text-xs">
-          <div className="flex items-center gap-1.5 text-stone-500 dark:text-stone-400">
-            <SlidersHorizontal className="w-3.5 h-3.5 text-[#fa5d19]" />
-            <span className="font-medium">Knowledge Scope:</span>
-          </div>
-
-          <div className="relative">
-            <button
-              onClick={() => setScopeDropdownOpen(!scopeDropdownOpen)}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white dark:bg-stone-800 border border-stone-200 dark:border-stone-700 text-xs font-medium text-stone-800 dark:text-stone-200 hover:border-[#fa5d19] transition-colors shadow-2xs"
-            >
-              {chatScope.type === "DOCUMENT" && (
-                <>
-                  <FileText className="w-3.5 h-3.5 text-[#fa5d19]" />
-                  <span className="truncate max-w-[140px]">
-                    {currentBook ? currentBook.name : "Current Document"}
-                  </span>
-                </>
-              )}
-              {chatScope.type === "FOLDER" && (
-                <>
-                  <Folder className="w-3.5 h-3.5 text-amber-500" />
-                  <span>Folder Scope</span>
-                </>
-              )}
-              {chatScope.type === "ALL" && (
-                <>
-                  <Globe className="w-3.5 h-3.5 text-blue-500" />
-                  <span>Entire Library</span>
-                </>
-              )}
-              <ChevronDown className="w-3 h-3 text-stone-400" />
-            </button>
-
-            {scopeDropdownOpen && (
-              <div className="absolute right-0 mt-1.5 w-52 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl shadow-xl z-50 p-1.5 space-y-1">
-                <button
-                  onClick={() => handleScopeChange("DOCUMENT")}
-                  disabled={!activeBookId}
-                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 disabled:opacity-40 text-left transition-colors"
-                >
-                  <FileText className="w-4 h-4 text-[#fa5d19] shrink-0" />
-                  <div className="truncate">
-                    <p className="font-medium truncate">Current Document</p>
-                    <p className="text-[10px] text-stone-400 truncate">
-                      {currentBook?.name || "No document selected"}
-                    </p>
-                  </div>
-                </button>
-
-                <button
-                  onClick={() => handleScopeChange("ALL")}
-                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 text-left transition-colors"
-                >
-                  <Globe className="w-4 h-4 text-blue-500 shrink-0" />
-                  <div>
-                    <p className="font-medium">Entire Library</p>
-                    <p className="text-[10px] text-stone-400">
-                      Search all indexed PDFs
-                    </p>
-                  </div>
-                </button>
-              </div>
+              ))
             )}
           </div>
         </div>
-
-        {/* Error banner */}
-        {chatError && (
-          <div className="bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 text-xs px-4 py-2 border-b border-rose-200 dark:border-rose-900 flex justify-between items-center">
-            <span>{chatError}</span>
-            <button onClick={() => useAppStore.setState({ chatError: null })}>
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Message Stream */}
+      ) : (
         <ChatMessageList
           messages={activeSession?.messages || []}
           loading={chatLoading}
           onJumpToPage={handleJumpToPage}
-          onPromptClick={(prompt) => {
-            setInputMessage(prompt);
-            textareaRef.current?.focus();
-          }}
+          onPromptClick={suggest}
         />
+      )}
 
-        {/* Chat Input & Prompts Section */}
-        <div className="p-3.5 border-t border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#141416]">
-          {/* Quick Action Chips */}
-          <div className="flex items-center gap-1.5 mb-2.5 overflow-x-auto pb-1 scrollbar-none">
-            <button
-              type="button"
-              onClick={() => {
-                setInputMessage(
-                  "Generate an interactive p5.js animation to visually explain the main concept of this document",
-                );
-                textareaRef.current?.focus();
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-[#fa5d19]/10 text-[#fa5d19] hover:bg-[#fa5d19]/20 border border-[#fa5d19]/30 transition-all shrink-0 cursor-pointer shadow-xs"
-            >
-              <Sparkles className="w-3 h-3 text-[#fa5d19]" />
-              <span>Animate Concept</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setInputMessage(
-                  "Generate comprehensive study notes and summary for this chapter",
-                );
-                textareaRef.current?.focus();
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 border border-emerald-500/30 transition-all shrink-0 cursor-pointer"
-            >
-              <FileText className="w-3 h-3 text-emerald-500" />
-              <span>Generate Study Notes</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setInputMessage(
-                  "Summarize the key takeaways and conclusions of this document",
-                );
-                textareaRef.current?.focus();
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-stone-100 hover:bg-stone-200 dark:bg-stone-800 dark:hover:bg-stone-700 text-stone-600 dark:text-stone-300 border border-stone-200/80 dark:border-stone-700 transition-colors shrink-0 cursor-pointer"
-            >
-              <span>Key Takeaways</span>
-            </button>
-          </div>
-
-          {/* Textarea Input Form */}
-          <form
-            onSubmit={handleSend}
-            className="relative rounded-2xl bg-stone-100/90 dark:bg-stone-800/60 border border-stone-200 dark:border-stone-700/80 focus-within:border-[#fa5d19] focus-within:ring-2 focus-within:ring-[#fa5d19]/20 transition-all p-1.5 flex flex-col"
-          >
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={inputMessage}
-              onChange={(e) => setInputMessage(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder="Ask anything or request notes/simulations (Enter to send)..."
-              disabled={chatLoading}
-              className="w-full bg-transparent resize-none px-2.5 py-1.5 text-xs sm:text-[13px] text-stone-900 dark:text-stone-100 placeholder-stone-400 focus:outline-none max-h-32 leading-relaxed"
-            />
-            <div className="flex items-center justify-between pt-1 px-1.5">
-              <span className="text-[10px] text-stone-400 font-mono">
-                Shift + Enter for newline
-              </span>
+      {/* Composer */}
+      <div className="px-4 pt-3 pb-[calc(1rem+var(--safe-bottom))] shrink-0">
+        {/* An empty chat shows the same suggestions as larger cards */}
+        {hasMessages && !historySidebarOpen && (
+          <div className="flex gap-2 mb-2.5 -mx-4 px-4 overflow-x-auto no-scrollbar">
+            {SUGGESTIONS.slice(0, 3).map(({ title: label, prompt }) => (
               <button
-                type="submit"
-                disabled={!inputMessage.trim() || chatLoading}
-                className="p-1.5 rounded-xl bg-[#fa5d19] text-white hover:bg-[#ff7a3d] disabled:opacity-25 disabled:hover:bg-[#fa5d19] transition-all cursor-pointer flex items-center justify-center shrink-0 shadow-xs"
-                title="Send message"
+                key={label}
+                type="button"
+                onClick={() => suggest(prompt)}
+                className="shrink-0 h-8 px-3.5 rounded-full bg-black/[.05] dark:bg-white/10 hover:bg-black/[.09] dark:hover:bg-white/15 text-[13px] cursor-pointer transition-colors"
               >
-                <Send className="w-3.5 h-3.5" />
+                {label}
               </button>
-            </div>
-          </form>
-          <div className="text-[10px] text-center text-stone-400/80 mt-2">
-            AI responses cite exact document pages with clickable jump-to-page
-            links.
+            ))}
           </div>
-        </div>
-      </motion.aside>
-    </AnimatePresence>
+        )}
+        <form
+          onSubmit={handleSend}
+          className="flex items-end gap-2 rounded-[26px] bg-black/[.05] dark:bg-white/[.07] p-1.5 pl-5 focus-within:ring-2 ring-[var(--text)] transition-shadow"
+        >
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={inputMessage}
+            onChange={(e) => setInputMessage(e.target.value)}
+            onKeyDown={handleKeyDown}
+            aria-label="Your question"
+            placeholder="Ask a question"
+            disabled={chatLoading}
+            className="flex-1 min-w-0 bg-transparent resize-none py-2 text-[16px] leading-6 placeholder:text-[var(--text-muted)] outline-none max-h-32"
+          />
+          <button
+            type="submit"
+            disabled={!inputMessage.trim() || chatLoading}
+            className="w-10 h-10 shrink-0 rounded-full bg-[#16150f] dark:bg-white text-white dark:text-black grid place-items-center cursor-pointer transition disabled:opacity-25 disabled:cursor-default active:scale-95"
+            aria-label="Send"
+            title="Send"
+          >
+            <ArrowUp size={19} />
+          </button>
+        </form>
+      </div>
+      </>)}
+    </motion.aside>
   );
 };
+
+const ScopeItem: React.FC<{ label: string; hint: string; active: boolean; disabled?: boolean; onClick: () => void }> = ({
+  label,
+  hint,
+  active,
+  disabled,
+  onClick,
+}) => (
+  <button
+    onClick={onClick}
+    disabled={disabled}
+    className="w-full flex items-center gap-3 rounded-xl px-3 py-2 text-left text-[var(--text)] cursor-pointer hover:bg-black/[.04] dark:hover:bg-white/[.06] disabled:opacity-40 disabled:cursor-default"
+  >
+    <span className="flex-1 min-w-0">
+      <span className="block text-[15px]">{label}</span>
+      <span className="block truncate text-[13px] text-[var(--text-muted)]">{hint}</span>
+    </span>
+    {active && <Check size={16} className="shrink-0" />}
+  </button>
+);

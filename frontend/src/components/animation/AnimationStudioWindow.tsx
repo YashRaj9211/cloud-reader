@@ -5,6 +5,7 @@ import {
   ChevronDown, ChevronUp, BookOpen, Palette,
 } from 'lucide-react';
 import { useAppStore } from '../../store';
+import { useShallow } from 'zustand/react/shallow';
 
 interface AnimationStudioWindowProps {
   onJumpToPage?: (pageNumber: number, documentId?: string) => void;
@@ -44,7 +45,9 @@ export const AnimationStudioWindow: React.FC<AnimationStudioWindowProps> = memo(
       books,
       activeBookId,
       setChatOpen,
-    } = useAppStore();
+    } = useAppStore(
+    useShallow((s) => ({ activeAnimation: s.activeAnimation, animationStudioOpen: s.animationStudioOpen, setAnimationStudioOpen: s.setAnimationStudioOpen, activeBookPage: s.activeBookPage, books: s.books, activeBookId: s.activeBookId, setChatOpen: s.setChatOpen })),
+  );
 
     const [isDocked,      setIsDocked]      = useState(false);
     const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);

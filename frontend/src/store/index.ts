@@ -8,8 +8,7 @@ import {
   DocumentNotesGroup,
   FolderDetailResponse,
   FolderResponse,
-  FolderUpdatePayload,
-  GlobalNoteItem,
+  PdfSource,
   QueryChunkResult,
   QueryScope,
   ScopeType,
@@ -24,20 +23,19 @@ import {
   deleteBookFile as apiDeleteBookFile,
   deleteChatSession as apiDeleteChatSession,
   deleteDirectory as apiDeleteDirectory,
-  fetchBookBytes,
   fetchBookIndexStatus,
-  fetchBulkIndexStatuses,
   fetchBookMarkdown,
   fetchChatSession,
   fetchChatSessions,
   fetchDirectories,
   fetchDirectoryDetails,
   fetchDriveNotes,
-  fetchGlobalNotes,
   fetchLibrary,
+  fetchPdfFile,
   getApiErrorMessage,
   getGoogleAuthUrl,
-  getStoredSessionToken,
+  getPdfSource,
+  isNoAnswer,
   logoutUser,
   moveBookToDirectory,
   querySemanticSearch,
@@ -51,7 +49,31 @@ import {
   updateDirectory as apiUpdateDirectory,
   uploadBookFile,
 } from '../lib/api';
+import { Connection, getConnection, isServerUp, ServerDownError, setConnectionMode } from '../lib/connection';
+import { canReachDrive, DriveAccessError } from '../lib/drive';
+import {
+  canUseDriveDirectly,
+  forgetDriveAccess,
+  getDriveToken,
+  getDriveUser,
+  prepareGoogle,
+  requestDriveAccess,
+} from '../lib/googleAccess';
+import {
+  clearDevice,
+  deletePending,
+  listStoredPdfs,
+  loadPending,
+  loadSnapshot,
+  PendingChange,
+  removePdf,
+  savePending,
+  saveSnapshot,
+  storePdf,
+} from '../lib/localStore';
+import { mergeProgress } from '../lib/mergeProgress';
 import { emptyProgress } from '../utils/helpers';
+import { notIndexed } from '../lib/indexing';
 
 export interface AppState {
   // ── Auth State ──
@@ -63,6 +85,24 @@ export interface AppState {
   login: () => Promise<void>;
   logout: () => Promise<void>;
   setAuthError: (error: string | null) => void;
+
+  // ── Connection State ──
+  /** Where data comes from; AI features need `server` */
+  connection: Connection;
+  /** Documents with changes that are only on this device so far */
+  unsavedIds: string[];
+  /** Google's window is open, or the library is being fetched after it */
+  isConnecting: boolean;
+  /** The backend is back, but wants a new sign-in before it can be used */
+  serverNeedsSignIn: boolean;
+  /** Documents that open without a connection; `pinned` ones were chosen to stay */
+  storedPdfs: Record<string, { pinned: boolean }>;
+  /** Connects the browser to Google Drive itself. Call it straight from a click. */
+  connectDrive: () => Promise<void>;
+  /** Looks for the backend and Drive, and moves to the best connection there is */
+  checkConnection: () => Promise<void>;
+  keepOnDevice: (bookId: string, keep: boolean) => Promise<void>;
+  refreshStoredPdfs: () => Promise<void>;
 
   // ── UI State ──
   darkMode: boolean;
@@ -106,25 +146,39 @@ export interface AppState {
   // ── Books & Library State ──
   books: Book[];
   activeBookId: string | null;
-  activeBookBytes: ArrayBuffer | null;
+  activePdf: PdfSource | null;
   activeBookPage: number;
   syncFileId: string | null;
   syncData: SyncData;
   isSaving: boolean;
   loadingLibrary: boolean;
-  loadingBookData: boolean;
+  /** The last attempt to load the library failed, so an empty list means nothing */
+  libraryFailed: boolean;
+  /** Name of the file being uploaded, for the progress message */
+  uploadingName: string | null;
   bookError: string | null;
   activeMarkdown: string | null;
   loadingMarkdown: boolean;
   loadLibrary: () => Promise<void>;
   selectBook: (bookId: string) => Promise<void>;
+  /** Leaves the reader and goes back to the library home */
+  closeBook: () => void;
+  /** Folder open on the library home; kept while reading so Back returns to it */
+  libraryFolderId: string | null;
+  calendarOpen: boolean;
+  setCalendarOpen: (open: boolean) => void;
+  setLibraryFolderId: (id: string | null) => void;
   changePage: (page: number) => void;
   uploadBook: (file: File) => Promise<void>;
   deleteBook: (bookId: string) => Promise<void>;
   updateBookStats: (
     bookId: string,
-    updater: (prev: BookProgress) => BookProgress
+    updater: (prev: BookProgress) => BookProgress,
+    /** Quiet time before the change is sent; page turns wait longer than annotations */
+    delayMs?: number
   ) => Promise<void>;
+  /** Sends every pending progress save now (the tab is being hidden or closed) */
+  flushPendingSaves: () => void;
   loadBookMarkdown: (bookId: string) => Promise<void>;
   setBookError: (err: string | null) => void;
 
@@ -143,9 +197,7 @@ export interface AppState {
 
   // ── Indexing & Pipeline State ──
   indexingStatus: Record<string, DocumentProcessingResponse>;
-  pollingTimers: Record<string, number>;
-  loadAllIndexingStatuses: () => Promise<void>;
-  startIndexing: (bookId: string, force?: boolean) => Promise<void>;
+  startIndexing: (bookId: string) => Promise<void>;
   unindexBook: (bookId: string) => Promise<void>;
   pollIndexingStatus: (bookId: string) => Promise<void>;
   stopIndexingPoll: (bookId: string) => void;
@@ -170,13 +222,11 @@ export interface AppState {
   setChatScope: (scope: { type: ScopeType; id?: string | null }) => void;
 
   // ── Global Notes & Semantic Search ──
-  globalNotes: GlobalNoteItem[];
   driveNotes: DocumentNotesGroup[];
   loadingDriveNotes: boolean;
   searchResults: QueryChunkResult[];
   isSearching: boolean;
   searchQuery: string;
-  loadGlobalNotes: () => Promise<void>;
   loadDriveNotes: () => Promise<void>;
   performSemanticSearch: (query: string, scope?: QueryScope) => Promise<void>;
   clearSearchResults: () => void;
@@ -186,7 +236,7 @@ export interface AppState {
 /**
  * Map any document identifier to the library's book id (the Google Drive file id).
  * Chat citations and vector-search hits carry the backend's internal Document UUID;
- * the bulk index-status map is keyed by both ids, which lets us translate.
+ * the index status of each book holds both ids, which lets us translate.
  */
 export function resolveLibraryBookId(
   id: string,
@@ -203,20 +253,225 @@ export function resolveLibraryBookId(
 
 // Re-entrancy guard for auth initialization
 let isAuthInitializing = false;
+let isChecking = false;
 const saveDebounceTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+const saveDueAt: Record<string, number> = {};
+const ANNOTATION_SAVE_DELAY_MS = 600;
+const PAGE_SAVE_DELAY_MS = 4000;
+
+// ── Changes on their way to Drive ───────────────────────────────────────────
+// A change is written to this device first, and removed there once Drive has it. It can
+// wait for as long as there is no connection.
+
+/** Every document's data when it was last in step with Drive */
+let inStep: Record<string, BookProgress> = {};
+const pending = new Map<string, PendingChange>();
+/** Saves on their way, by document: one at a time each, so that every one starts from the last */
+const sending = new Map<string, Promise<void>>();
+/** While the library is fetched nothing is sent: the answer would already be outdated */
+let isFetchingLibrary = false;
+
+const showUnsaved = () => useAppStore.setState({ unsavedIds: [...pending.keys()] });
+
+/** Sends a book's latest progress; reads it when it fires, not when scheduled */
+function sendProgress(bookId: string): Promise<void> {
+  const work = (sending.get(bookId) ?? Promise.resolve())
+    .then(() => sendChange(bookId))
+    .finally(() => {
+      if (sending.get(bookId) === work) sending.delete(bookId);
+    });
+  sending.set(bookId, work);
+  return work;
+}
+
+async function sendChange(bookId: string) {
+  clearTimeout(saveDebounceTimers[bookId]);
+  delete saveDebounceTimers[bookId];
+  delete saveDueAt[bookId];
+  const change = pending.get(bookId);
+  if (!change) return;
+  const { mine, base } = change;
+  const isKept = await savePending({ ...change });
+
+  if (getConnection() === 'local' || isFetchingLibrary) {
+    if (!isKept) {
+      useAppStore.setState({
+        bookError: 'This browser does not let the app store your changes. Keep the page open until you are connected again.',
+      });
+    }
+    showUnsaved();
+    return;
+  }
+
+  useAppStore.setState({ isSaving: true });
+  try {
+    const saved = await updateBookProgress(bookId, mine, base);
+    inStep[bookId] = saved;
+    // The document may have been changed further, or deleted, while this was on its way
+    const now = pending.get(bookId);
+    if (now) {
+      const merged = mergeProgress(mine, now.mine, saved);
+      if (now.mine === mine) {
+        pending.delete(bookId);
+        await deletePending(bookId);
+      } else {
+        now.base = saved;
+        now.mine = merged;
+      }
+      if (saved !== mine) {
+        useAppStore.setState((state) => ({
+          syncData: { ...state.syncData, books: { ...state.syncData.books, [bookId]: merged } },
+        }));
+      }
+    }
+    showUnsaved();
+  } catch (err) {
+    console.error('Progress sync failed:', err);
+    showUnsaved();
+    if (getConnection() === 'drive' && (err instanceof DriveAccessError || isNoAnswer(err))) goLocal();
+    watchConnection();
+  } finally {
+    useAppStore.setState({ isSaving: false });
+  }
+}
+
+const flushPending = () => Promise.all([...pending.keys()].map(sendProgress));
+
+// ── Moving between the backend, Google Drive and this device ────────────────
+
+const setConnection = (connection: Connection) => {
+  setConnectionMode(connection);
+  useAppStore.setState({ connection });
+};
+
+/** Google access has run out, or there is no signal */
+function goLocal() {
+  setConnection('local');
+  // Loaded now, so that the click on Connect can open Google's window at once
+  prepareGoogle().catch(() => {});
+}
+
+let watching: ReturnType<typeof setInterval> | null = null;
+const WATCH_MS = 30_000;
+/** Looks again from time to time, until the backend is back and everything is saved */
+function watchConnection() {
+  watching ??= setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    if (getConnection() === 'server' && pending.size === 0) {
+      clearInterval(watching!);
+      watching = null;
+      return;
+    }
+    void useAppStore.getState().checkConnection();
+  }, WATCH_MS);
+}
+
+/** The backend does not answer: carry on with Google Drive, or with what is on this device */
+async function leaveServer() {
+  if (getConnection() !== 'server') return;
+  const { user: signedIn } = useAppStore.getState();
+  const driveUser = getDriveUser();
+  setConnection('local'); // before the first wait, so that nothing goes to the backend anymore
+  stopAllIndexPolls();
+  prepareGoogle().catch(() => {});
+  watchConnection();
+
+  const snapshot = signedIn ? null : await loadSnapshot();
+  const user = signedIn ?? snapshot?.user ?? null;
+  if (snapshot) {
+    const books = { ...snapshot.syncData.books };
+    inStep = { ...books };
+    for (const change of await loadPending(snapshot.user.email)) {
+      pending.set(change.bookId, change);
+      books[change.bookId] = change.mine;
+    }
+    useAppStore.setState({
+      user: snapshot.user,
+      books: snapshot.books,
+      folders: snapshot.folders,
+      indexingStatus: snapshot.indexingStatus,
+      syncData: { books },
+      needsAuth: false,
+      libraryFailed: false,
+    });
+    showUnsaved();
+  } else if (!user) {
+    useAppStore.setState({ needsAuth: true });
+  }
+  useAppStore.setState({ bookError: null, loadingInit: false });
+
+  if (driveUser && getDriveToken() && (!user || user.email === driveUser.email)) {
+    setConnection('drive');
+    useAppStore.setState({ user: user ?? driveUser, needsAuth: false });
+    await useAppStore.getState().loadLibrary();
+  }
+  reopenBook();
+}
+
+/** An open document that still fetches pages from the backend continues from another source */
+function reopenBook() {
+  const { activeBookId, activePdf, books, connection, storedPdfs } = useAppStore.getState();
+  if (!activeBookId || !activePdf?.isRemote || connection === 'server') return;
+  // Without another source it stays open: the pages loaded so far can still be read
+  if (connection !== 'drive' && !storedPdfs[activeBookId]) return;
+  useAppStore.setState({ activePdf: getPdfSource(books.find((b) => b.id === activeBookId) ?? { id: activeBookId }) });
+}
+
+/** For features that need the backend. True means: do not try. */
+const isAiOff = () => getConnection() !== 'server';
+
+// Active index polls: bookId → pending timer. A poll that is no longer in the map is stopped.
+const indexPolls = new Map<string, { timer?: ReturnType<typeof setTimeout> }>();
+const INDEX_POLL_MS = 2500;
+
+function stopAllIndexPolls() {
+  indexPolls.forEach((poll) => clearTimeout(poll.timer));
+  indexPolls.clear();
+}
 
 // Global auth expired listener
 if (typeof window !== 'undefined') {
   window.addEventListener('cloud_pdf:auth_expired', () => {
-    Object.values(useAppStore.getState().pollingTimers).forEach((id) => window.clearInterval(id));
+    stopAllIndexPolls();
     useAppStore.setState({
       user: null,
       needsAuth: true,
       loadingInit: false,
-      pollingTimers: {},
       authError: 'Your Google session expired. Please sign in again.',
     });
   });
+
+  // A request failed without an answer, the network came back, or the app was reopened
+  const check = () => {
+    const { needsAuth, loadingInit, checkConnection } = useAppStore.getState();
+    if (!loadingInit && (getConnection() !== 'server' || pending.size > 0 || !needsAuth)) void checkConnection();
+  };
+  window.addEventListener('cloud_pdf:server_trouble', check);
+  window.addEventListener('online', check);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && (getConnection() !== 'server' || pending.size > 0)) check();
+  });
+}
+
+/** The page to open a book at: the most recent of the synced and the local position. */
+function lastReadPage(bookId: string, state: Pick<AppState, 'books' | 'syncData'>): number {
+  const synced = state.syncData.books[bookId];
+  const book = state.books.find((b) => b.id === bookId);
+  let localPage = 0;
+  let localTime = 0;
+  try {
+    localPage = parseInt(localStorage.getItem(`cloudreader_last_page_${bookId}`) || '0', 10);
+    localTime = parseInt(localStorage.getItem(`cloudreader_last_time_${bookId}`) || '0', 10);
+  } catch { /* storage unavailable */ }
+  const time = (iso?: string | null) => (iso ? new Date(iso).getTime() || 0 : 0);
+  const [latest] = [
+    { page: synced?.currentPage || 0, time: time(synced?.lastReadTime) },
+    { page: book?.currentPage || 0, time: time(book?.lastReadTime) },
+    { page: localPage || 0, time: localTime || 0 },
+  ]
+    .filter((c) => c.page > 0)
+    .sort((a, b) => b.time - a.time);
+  return latest?.page ?? 1;
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -253,16 +508,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       const authStatus = await checkAuthSession();
       if (authStatus.authenticated && authStatus.user) {
         set({ user: authStatus.user, needsAuth: false });
-        // Auto-load library, indexing statuses, folders, notes & chat sessions on successful auth
-        get().loadLibrary(); // also loads bulk indexing statuses
-        get().loadFolders();
-        get().loadDriveNotes();
-        get().loadChatSessions();
+        // One request fills books, folders, progress and index statuses.
+        // Drive notes are secondary and wait for it; chat sessions load with the chat drawer.
+        get().loadLibrary().then(() => get().loadDriveNotes());
+        void get().refreshStoredPdfs();
       } else {
         set({ needsAuth: true });
       }
     } catch (err) {
-      set({ needsAuth: true, authError: getApiErrorMessage(err) });
+      if (err instanceof ServerDownError) {
+        await get().refreshStoredPdfs();
+        await leaveServer();
+      } else {
+        set({ needsAuth: true, authError: getApiErrorMessage(err) });
+      }
     } finally {
       isAuthInitializing = false;
       set({ loadingInit: false });
@@ -270,6 +529,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   login: async () => {
+    // The backend's sign-in is out of reach: Google's own window does it
+    if (getConnection() !== 'server' && !get().serverNeedsSignIn) return get().connectDrive();
+    await flushPending(); // the page is left: changes must at least be on this device
     set({ loadingInit: true, authError: null });
     try {
       const authUrl = await getGoogleAuthUrl();
@@ -277,31 +539,53 @@ export const useAppStore = create<AppState>((set, get) => ({
         window.location.href = authUrl;
       }
     } catch (err) {
+      if (isNoAnswer(err) && !(await isServerUp())) {
+        await leaveServer();
+        set({ loadingInit: false });
+        return;
+      }
       set({ loadingInit: false, authError: getApiErrorMessage(err) });
     }
   },
 
   logout: async () => {
+    if (pending.size > 0) await Promise.race([flushPending(), new Promise((done) => setTimeout(done, 4000))]);
+    if (
+      pending.size > 0 &&
+      !window.confirm('Some of your notes are only on this device and not in Google Drive yet. Signing out deletes them. Sign out anyway?')
+    ) {
+      return;
+    }
     try {
       await logoutUser();
     } catch (err) {
       console.error('Logout error:', err);
     } finally {
       // Clear timers (index polling + pending annotation saves)
-      const { pollingTimers } = get();
-      Object.values(pollingTimers).forEach((id) => window.clearInterval(id as any));
+      stopAllIndexPolls();
       Object.keys(saveDebounceTimers).forEach((id) => {
         clearTimeout(saveDebounceTimers[id]);
         delete saveDebounceTimers[id];
       });
+      pending.clear();
+      inStep = {};
+      forgetDriveAccess();
+      await clearDevice();
 
       set({
+        unsavedIds: [],
+        storedPdfs: {},
+        serverNeedsSignIn: false,
         user: null,
         needsAuth: true,
         books: [],
         activeBookId: null,
-        activeBookBytes: null,
+        activePdf: null,
+        activeBookPage: 1,
         activeMarkdown: null,
+        bookError: null,
+        activeFolderId: null,
+        folderDetails: {},
         syncData: { books: {} },
         syncFileId: null,
         indexingStatus: {},
@@ -311,10 +595,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         chatScope: { type: 'ALL', id: null },
         folders: [],
         driveNotes: [],
-        globalNotes: [],
         searchResults: [],
         searchQuery: '',
-        pollingTimers: {},
         chatOpen: false,
         activeAnimation: null,
         animationStudioOpen: false,
@@ -323,6 +605,108 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setAuthError: (authError) => set({ authError }),
+
+  // ── Connection State Defaults ──
+  connection: 'server',
+  unsavedIds: [],
+  isConnecting: false,
+  serverNeedsSignIn: false,
+  storedPdfs: {},
+
+  connectDrive: async () => {
+    if (get().isConnecting) return;
+    if (!canUseDriveDirectly) {
+      set({ authError: 'The server cannot be reached right now. Please try again later.' });
+      return;
+    }
+    set({ isConnecting: true, authError: null, bookError: null });
+    try {
+      const { user } = get();
+      const driveUser = await requestDriveAccess(user?.email);
+      if (user && user.email !== driveUser.email) {
+        forgetDriveAccess();
+        throw new Error(`This library belongs to ${user.email}. Please choose that Google account.`);
+      }
+      // The backend may have come back while Google's window was open
+      if (getConnection() !== 'server') {
+        setConnection('drive');
+        set({ user: user ?? driveUser, needsAuth: false });
+        watchConnection();
+        await get().loadLibrary();
+        reopenBook();
+      }
+    } catch (err) {
+      set(get().needsAuth ? { authError: getApiErrorMessage(err) } : { bookError: getApiErrorMessage(err) });
+    } finally {
+      set({ isConnecting: false });
+    }
+  },
+
+  checkConnection: async () => {
+    if (isChecking) return;
+    isChecking = true;
+    try {
+      let isUp = await isServerUp();
+      if (getConnection() === 'server') {
+        // One failed answer can be a hiccup
+        if (!isUp) {
+          await new Promise((done) => setTimeout(done, 1500));
+          isUp = await isServerUp();
+        }
+        if (isUp) await flushPending();
+        else await leaveServer();
+        return;
+      }
+
+      if (isUp) {
+        const { user } = get();
+        const session = await checkAuthSession().catch(() => null);
+        if (session?.authenticated && session.user && (!user || user.email === session.user.email)) {
+          setConnection('server');
+          set({ user: session.user, needsAuth: false, serverNeedsSignIn: false, authError: null });
+          await get().loadLibrary();
+          return;
+        }
+        // Reading and writing notes goes on; only the AI features wait for the sign-in
+        if (session) set({ serverNeedsSignIn: true });
+        if (session && !user) setConnection('server');
+      } else {
+        set({ serverNeedsSignIn: false });
+      }
+
+      if (getConnection() === 'local' && get().user && getDriveToken() && (await canReachDrive())) {
+        setConnection('drive');
+        await get().loadLibrary();
+        reopenBook();
+      } else if (getConnection() === 'drive') {
+        await flushPending();
+      }
+    } finally {
+      isChecking = false;
+    }
+  },
+
+  refreshStoredPdfs: async () => set({ storedPdfs: await listStoredPdfs() }),
+
+  keepOnDevice: async (bookId, keep) => {
+    const book = get().books.find((b) => b.id === bookId);
+    if (!book) return;
+    try {
+      if (keep) {
+        const file = await fetchPdfFile(book);
+        if (!(await storePdf(book.id, book.contentHash, file, true))) {
+          throw new Error('There is no room for it on this device.');
+        }
+        // Asks the browser not to clear it when space runs low
+        void navigator.storage?.persist?.();
+      } else {
+        await removePdf(bookId);
+      }
+    } catch (err) {
+      set({ bookError: `Could not keep the document on this device: ${getApiErrorMessage(err)}` });
+    }
+    await get().refreshStoredPdfs();
+  },
 
   // ── UI State Defaults ──
   darkMode: (() => {
@@ -394,13 +778,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   // ── Books & Library State Defaults ──
   books: [],
   activeBookId: null,
-  activeBookBytes: null,
+  activePdf: null,
   activeBookPage: 1,
   syncFileId: null,
   syncData: { books: {} },
   isSaving: false,
   loadingLibrary: false,
-  loadingBookData: false,
+  libraryFailed: false,
+  uploadingName: null,
   bookError: null,
   activeMarkdown: null,
   loadingMarkdown: false,
@@ -409,44 +794,76 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   loadLibrary: async () => {
     set({ loadingLibrary: true, bookError: null });
+    isFetchingLibrary = true;
+    let isLoaded = false;
     try {
+      // What is being saved right now must be in the answer
+      await Promise.allSettled([...sending.values()]);
       const data = await fetchLibrary();
-      const books = data.books || [];
-      const syncData = data.syncData || { books: {} };
-      set({
-        books,
-        syncData,
-        syncFileId: data.syncFileId || null,
-      });
+      const fetched = data.syncData?.books ?? {};
+      const known = new Set([...(data.books ?? []), ...get().books].map((b) => b.id));
 
-      // Load all indexing statuses concurrently
-      get().loadAllIndexingStatuses();
-
-      if (books.length > 0 && !get().activeBookId) {
-        const sorted = [...books].sort((a, b) => {
-          const tA = a.lastReadTime ? new Date(a.lastReadTime).getTime() : 0;
-          const tB = b.lastReadTime ? new Date(b.lastReadTime).getTime() : 0;
-          return tB - tA;
-        });
-        const target = sorted[0];
-        await get().selectBook(target.id);
+      // Changes that have not reached Drive are laid over what came from there
+      const owner = get().user?.email ?? '';
+      for (const change of await loadPending(owner)) {
+        if (!pending.has(change.bookId)) pending.set(change.bookId, change);
       }
+      inStep = { ...fetched };
+      const progress = { ...fetched };
+      for (const [bookId, change] of pending) {
+        if (!known.has(bookId)) {
+          pending.delete(bookId); // the document has been deleted elsewhere
+          void deletePending(bookId);
+          continue;
+        }
+        change.mine = mergeProgress(change.base, change.mine, fetched[bookId]);
+        change.base = fetched[bookId] ?? null;
+        progress[bookId] = change.mine;
+      }
+
+      set((state) => ({
+        libraryFailed: false,
+        books: data.books || [],
+        syncData: { books: progress },
+        syncFileId: data.syncFileId || null,
+        folders: data.folders || [],
+        // null: nobody could tell; keep what we know instead of guessing
+        indexingStatus: data.indexStatuses ?? state.indexingStatus,
+      }));
+      Object.entries(data.indexStatuses ?? {}).forEach(([id, status]) => {
+        if (status.status === 'PROCESSING') get().pollIndexingStatus(id);
+      });
+      isLoaded = true;
+      showUnsaved();
+
+      // The app opens on the library home; the last-read book is offered there as "Keep reading"
     } catch (err) {
-      set({ bookError: getApiErrorMessage(err) });
+      const wasServer = getConnection() === 'server';
+      if (wasServer && isNoAnswer(err) && !(await isServerUp())) {
+        isFetchingLibrary = false;
+        await leaveServer();
+        return;
+      }
+      if (!wasServer && (err instanceof DriveAccessError || isNoAnswer(err))) goLocal();
+      // A library that is already on screen stays there
+      const hasLibrary = get().books.length > 0 || get().folders.length > 0;
+      set({
+        libraryFailed: !hasLibrary,
+        bookError: hasLibrary && !wasServer ? null : `Could not load your library: ${getApiErrorMessage(err)}`,
+      });
     } finally {
+      isFetchingLibrary = false;
       set({ loadingLibrary: false });
     }
+    if (isLoaded) void flushPending();
   },
 
   selectBook: async (requestedId: string) => {
     const bookId = resolveLibraryBookId(requestedId, get());
-    if (get().activeBookId === bookId && (get().activeBookBytes || get().loadingBookData)) {
-      return;
-    }
+    const { activeBookId: prevBookId, activeBookPage: prevPage, activePdf } = get();
+    if (prevBookId === bookId && activePdf) return;
 
     // Persist previous book's page before switching
-    const prevBookId = get().activeBookId;
-    const prevPage = get().activeBookPage;
     if (prevBookId && prevPage) {
       try {
         localStorage.setItem(`cloudreader_last_page_${prevBookId}`, String(prevPage));
@@ -454,61 +871,39 @@ export const useAppStore = create<AppState>((set, get) => ({
       } catch (e) { }
     }
 
+    const book = get().books.find((b) => b.id === bookId);
     set({
       activeBookId: bookId,
-      activeBookBytes: null,
-      loadingBookData: true,
+      activeBookPage: lastReadPage(bookId, get()),
+      activePdf: getPdfSource(book ?? { id: bookId }),
       bookError: null,
       activeMarkdown: null,
     });
 
-    try {
-      const bytes = await fetchBookBytes(bookId);
-      // User switched to another book while this one was downloading: drop it
-      if (get().activeBookId !== bookId) return;
+    if (!get().indexingStatus[bookId]) get().pollIndexingStatus(bookId);
+  },
 
-      // Determine last read page with multi-tier fallback, respecting timestamps:
-      const cached = get().syncData.books[bookId];
-      const bookObj = get().books.find((b) => b.id === bookId);
-      const localSaved = parseInt(
-        localStorage.getItem(`cloudreader_last_page_${bookId}`) || '0',
-        10
-      );
-      const localSavedTime = parseInt(
-        localStorage.getItem(`cloudreader_last_time_${bookId}`) || '0',
-        10
-      );
+  libraryFolderId: null,
+  calendarOpen: false,
+  setCalendarOpen: (calendarOpen) => set({ calendarOpen }),
+  setLibraryFolderId: (libraryFolderId) => set({ libraryFolderId }),
 
-      const cachedTime = cached?.lastReadTime ? new Date(cached.lastReadTime).getTime() : 0;
-      const bookObjTime = bookObj?.lastReadTime ? new Date(bookObj.lastReadTime).getTime() : 0;
-
-      let page = 1;
-      
-      const candidates = [
-        { page: cached?.currentPage || 0, time: cachedTime },
-        { page: bookObj?.currentPage || 0, time: bookObjTime },
-        { page: localSaved, time: localSavedTime }
-      ].filter(c => c.page > 0);
-
-      if (candidates.length > 0) {
-        // Sort descending by time to pick the most recently saved page
-        candidates.sort((a, b) => b.time - a.time);
-        page = candidates[0].page;
-      }
-
-      set({
-        activeBookBytes: bytes,
-        activeBookPage: page,
-      });
-
-      // Also auto-poll if book is currently in PROCESSING state
-      get().pollIndexingStatus(bookId);
-    } catch (err) {
-      if (get().activeBookId !== bookId) return;
-      set({ bookError: `Failed to download file: ${getApiErrorMessage(err)}` });
-    } finally {
-      if (get().activeBookId === bookId) set({ loadingBookData: false });
+  closeBook: () => {
+    const { activeBookId, activeBookPage } = get();
+    if (activeBookId && activeBookPage) {
+      try {
+        localStorage.setItem(`cloudreader_last_page_${activeBookId}`, String(activeBookPage));
+        localStorage.setItem(`cloudreader_last_time_${activeBookId}`, String(Date.now()));
+      } catch (e) { }
     }
+    get().flushPendingSaves();
+    set({
+      activeBookId: null,
+      activePdf: null,
+      activeMarkdown: null,
+      annotationsOpen: false,
+      viewMode: 'pdf',
+    });
   },
 
   changePage: (page: number) => {
@@ -522,16 +917,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         localStorage.setItem(`cloudreader_last_time_${activeBookId}`, String(Date.now()));
       } catch (e) { }
 
+      // localStorage already holds the page, so the Drive write can wait for a pause
       updateBookStats(activeBookId, (prev) => ({
         ...prev,
         currentPage: page,
         lastReadTime: new Date().toISOString(),
-      }));
+      }), PAGE_SAVE_DELAY_MS);
     }
   },
 
   uploadBook: async (file: File) => {
-    set({ loadingLibrary: true, bookError: null });
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+      set({ bookError: `"${file.name}" is not a PDF. Only PDF files can be added.` });
+      return;
+    }
+    set({ loadingLibrary: true, uploadingName: file.name, bookError: null });
     try {
       const newBook = await uploadBookFile(file);
       const initialStats = emptyProgress(1);
@@ -542,12 +942,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((state) => ({
         books: [newBook, ...state.books],
         syncData: nextSyncData,
+        indexingStatus: { ...state.indexingStatus, [newBook.id]: notIndexed(newBook.id) },
       }));
       await get().selectBook(newBook.id);
     } catch (err) {
       set({ bookError: `Upload failed: ${getApiErrorMessage(err)}` });
     } finally {
-      set({ loadingLibrary: false });
+      set({ loadingLibrary: false, uploadingName: null });
     }
   },
 
@@ -560,7 +961,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ loadingLibrary: true });
     try {
       await apiDeleteBookFile(bookId);
-      // A pending debounced save would PATCH the deleted book back into the sync file
+      // A pending save would write the deleted book back into the sync file
+      pending.delete(bookId);
+      await deletePending(bookId);
+      await removePdf(bookId);
+      void get().refreshStoredPdfs();
+      showUnsaved();
       if (saveDebounceTimers[bookId]) {
         clearTimeout(saveDebounceTimers[bookId]);
         delete saveDebounceTimers[bookId];
@@ -576,7 +982,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           syncData: { ...state.syncData, books: remainingBooks },
           indexingStatus: remainingStatus,
           activeBookId: wasActive ? null : state.activeBookId,
-          activeBookBytes: wasActive ? null : state.activeBookBytes,
+          activePdf: wasActive ? null : state.activePdf,
           activeMarkdown: wasActive ? null : state.activeMarkdown,
           activeBookPage: wasActive ? 1 : state.activeBookPage,
         };
@@ -590,7 +996,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   updateBookStats: async (
     bookId: string,
-    updater: (prev: BookProgress) => BookProgress
+    updater: (prev: BookProgress) => BookProgress,
+    delayMs: number = ANNOTATION_SAVE_DELAY_MS
   ) => {
     const current = get().syncData.books[bookId] || emptyProgress(get().activeBookPage);
     const next = updater({ ...current });
@@ -599,27 +1006,32 @@ export const useAppStore = create<AppState>((set, get) => ({
       books: { ...get().syncData.books, [bookId]: next },
     };
     set({ syncData: updatedSyncData });
+    const change = pending.get(bookId);
+    if (change) change.mine = next;
+    else pending.set(bookId, { bookId, owner: get().user?.email ?? '', base: inStep[bookId] ?? null, mine: next });
 
     // Debounce network sync per book so continuous scrolling does not storm the backend.
     // Per-book timers: switching books within the debounce window must not drop the
     // previous book's pending save. Always send the latest state at fire time.
-    if (saveDebounceTimers[bookId]) clearTimeout(saveDebounceTimers[bookId]);
-    saveDebounceTimers[bookId] = setTimeout(async () => {
-      delete saveDebounceTimers[bookId];
-      const latest = get().syncData.books[bookId];
-      if (!latest) return;
-      set({ isSaving: true });
-      try {
-        await updateBookProgress(bookId, latest);
-      } catch (err) {
-        console.error('Annotation sync failed:', err);
-      } finally {
-        set({ isSaving: false });
-      }
-    }, 600);
+    // A save already due sooner is not pushed back: it sends the latest state anyway
+    const dueAt = Date.now() + delayMs;
+    if (saveDebounceTimers[bookId]) {
+      if ((saveDueAt[bookId] ?? Infinity) <= dueAt && delayMs > ANNOTATION_SAVE_DELAY_MS) return;
+      clearTimeout(saveDebounceTimers[bookId]);
+    }
+    saveDueAt[bookId] = dueAt;
+    saveDebounceTimers[bookId] = setTimeout(() => sendProgress(bookId), delayMs);
+  },
+
+  flushPendingSaves: () => {
+    for (const bookId of Object.keys(saveDebounceTimers)) {
+      clearTimeout(saveDebounceTimers[bookId]);
+      sendProgress(bookId);
+    }
   },
 
   loadBookMarkdown: async (bookId: string) => {
+    if (isAiOff()) return;
     set({ loadingMarkdown: true });
     try {
       const res = await fetchBookMarkdown(bookId);
@@ -720,94 +1132,38 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   // ── Indexing & Pipeline State Defaults ──
   indexingStatus: {},
-  pollingTimers: {},
 
-  loadAllIndexingStatuses: async () => {
-    try {
-      const statuses = await fetchBulkIndexStatuses();
-      if (!statuses) return;
+  startIndexing: async (bookId: string) => {
+    if (isAiOff()) return;
+    // The server has the final say; this only avoids a pointless request
+    const previous = get().indexingStatus[bookId];
+    if (previous?.status === 'INDEXED' || previous?.status === 'PROCESSING') return;
 
-      set((state) => ({
-        indexingStatus: {
-          ...state.indexingStatus,
-          ...statuses,
-        },
-      }));
-
-      // Check for any books currently processing and ensure polling is running
-      Object.entries(statuses).forEach(([id, status]) => {
-        if (status.status === 'PROCESSING' && !get().pollingTimers[id]) {
-          get().pollIndexingStatus(id);
-        }
+    const setStatus = (status?: DocumentProcessingResponse) =>
+      set((state) => {
+        const { [bookId]: _old, ...others } = state.indexingStatus;
+        return { indexingStatus: status ? { ...others, [bookId]: status } : others };
       });
-    } catch (err) {
-      console.warn('Failed to pre-fetch bulk indexing statuses:', err);
-    }
-  },
 
-  startIndexing: async (bookId: string, force = false) => {
-    // Client-side guard: never re-index a book that is already indexed / in progress
-    const existing = get().indexingStatus[bookId]?.status;
-    if (!force && (existing === 'INDEXED' || existing === 'PROCESSING')) {
-      return;
-    }
+    // Optimistic status update
+    setStatus({ ...notIndexed(bookId), status: 'PROCESSING' });
     try {
-      // Optimistic status update
-      set((state) => ({
-        indexingStatus: {
-          ...state.indexingStatus,
-          [bookId]: {
-            id: bookId,
-            document_id: bookId,
-            status: 'PROCESSING',
-            total_pages: 0,
-            total_chunks: 0,
-            processed_chunks: 0,
-          },
-        },
-      }));
-
-      // Server returns already_indexed / already_processing without re-running;
-      // polling then refreshes the real status either way.
-      await triggerBookIndex(bookId, force);
-      get().pollIndexingStatus(bookId);
+      // Answers already_indexed / already_processing without starting over
+      await triggerBookIndex(bookId);
     } catch (err) {
+      setStatus(previous);
       alert(`Could not start indexing: ${getApiErrorMessage(err)}`);
-      set((state) => ({
-        indexingStatus: {
-          ...state.indexingStatus,
-          [bookId]: {
-            id: bookId,
-            document_id: bookId,
-            status: 'FAILED',
-            total_pages: 0,
-            total_chunks: 0,
-            processed_chunks: 0,
-            error_message: getApiErrorMessage(err),
-          },
-        },
-      }));
     }
+    get().pollIndexingStatus(bookId);
   },
 
   unindexBook: async (bookId: string) => {
+    if (isAiOff()) return;
     get().stopIndexingPoll(bookId);
     try {
       await removeBookIndex(bookId);
-      // Reset the book's indexing status in store to NOT_INDEXED
       set((state) => ({
-        indexingStatus: {
-          ...state.indexingStatus,
-          [bookId]: {
-            id: bookId,
-            document_id: bookId,
-            status: 'NOT_INDEXED' as any,
-            total_pages: 0,
-            total_chunks: 0,
-            processed_chunks: 0,
-          },
-        },
-        activeMarkdown: state.activeBookId === bookId ? null : state.activeMarkdown,
+        indexingStatus: { ...state.indexingStatus, [bookId]: notIndexed(bookId) },
       }));
     } catch (err) {
       alert(`Could not remove from index: ${getApiErrorMessage(err)}`);
@@ -815,79 +1171,41 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   pollIndexingStatus: async (bookId: string) => {
-    // Clear any existing poll timer for this book
+    if (isAiOff()) return;
     get().stopIndexingPoll(bookId);
+    const poll: { timer?: ReturnType<typeof setTimeout> } = {};
+    indexPolls.set(bookId, poll);
 
+    // Each request is scheduled after the previous one finished, so slow responses never pile up
     const check = async () => {
+      const before = get().indexingStatus[bookId]?.status;
       try {
         const status = await fetchBookIndexStatus(bookId);
+        if (indexPolls.get(bookId) !== poll) return;
         set((state) => ({
-          indexingStatus: {
-            ...state.indexingStatus,
-            [bookId]: status,
-          },
+          indexingStatus: { ...state.indexingStatus, [bookId]: status },
+          // A finished run may have produced new Markdown
+          activeMarkdown:
+            before === 'PROCESSING' && status.status === 'INDEXED' && state.activeBookId === bookId
+              ? null
+              : state.activeMarkdown,
         }));
-
-        // Stop polling once finished, failed, or unindexed
-        if (status.status === 'INDEXED' || status.status === 'FAILED' || status.status === 'UPLOADED') {
-          get().stopIndexingPoll(bookId);
-        }
-      } catch (err) {
-        const httpStatus = (err as any)?.response?.status;
-        if (httpStatus === 404) {
-          // Document unknown to the backend: genuinely not indexed
-          set((state) => ({
-            indexingStatus: {
-              ...state.indexingStatus,
-              [bookId]: {
-                id: bookId,
-                document_id: bookId,
-                status: 'NOT_INDEXED' as any,
-                total_pages: 0,
-                total_chunks: 0,
-                processed_chunks: 0,
-              },
-            },
-          }));
-          get().stopIndexingPoll(bookId);
-        } else if (!get().indexingStatus[bookId]) {
-          // Transient error (network/401/5xx) with no known status: leave undefined
-          // ("unknown") rather than claiming NOT_INDEXED; keep previous status otherwise.
-          get().stopIndexingPoll(bookId);
-        }
-        // Otherwise keep the previous status; an active poll will retry.
+      } catch {
+        // Keep the last known status; while it is PROCESSING the next check retries
+        if (indexPolls.get(bookId) !== poll) return;
+      }
+      if (get().indexingStatus[bookId]?.status === 'PROCESSING') {
+        poll.timer = setTimeout(check, INDEX_POLL_MS);
+      } else {
+        indexPolls.delete(bookId);
       }
     };
-
-    // Initial check
     await check();
-
-    // Another poll for this book may have started while we awaited; clear it so
-    // only one interval exists (an overwritten id used to leak and poll forever).
-    get().stopIndexingPoll(bookId);
-
-    const currentStatus = get().indexingStatus[bookId];
-    if (currentStatus?.status === 'PROCESSING' && get().user) {
-      const intervalId = window.setInterval(check, 2500);
-      set((state) => ({
-        pollingTimers: {
-          ...state.pollingTimers,
-          [bookId]: intervalId,
-        },
-      }));
-    }
   },
 
   stopIndexingPoll: (bookId: string) => {
-    const existing = get().pollingTimers[bookId];
-    if (existing) {
-      window.clearInterval(existing);
-      set((state) => {
-        const next = { ...state.pollingTimers };
-        delete next[bookId];
-        return { pollingTimers: next };
-      });
-    }
+    clearTimeout(indexPolls.get(bookId)?.timer);
+    indexPolls.delete(bookId);
   },
 
   // ── AI Chat & Scoped RAG State Defaults ──
@@ -901,6 +1219,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setChatScope: (chatScope) => set({ chatScope }),
 
   loadChatSessions: async () => {
+    if (isAiOff()) return;
     try {
       const sessions = await fetchChatSessions();
       set({ chatSessions: sessions });
@@ -960,20 +1279,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   deleteSession: async (sessionId: string) => {
     try {
       await apiDeleteChatSession(sessionId);
-      set((state) => {
-        const filtered = state.chatSessions.filter((s) => s.id !== sessionId);
-        const nextActive =
-          state.activeSessionId === sessionId
-            ? filtered.length > 0
-              ? filtered[0].id
-              : null
-            : state.activeSessionId;
-        return {
-          chatSessions: filtered,
-          activeSessionId: nextActive,
-          activeSession: filtered.find((s) => s.id === nextActive) || null,
-        };
+      const wasActive = get().activeSessionId === sessionId;
+      const remaining = get().chatSessions.filter((s) => s.id !== sessionId);
+      set({
+        chatSessions: remaining,
+        ...(wasActive ? { activeSessionId: null, activeSession: null } : {}),
       });
+      // The list holds no messages, so the next session has to be loaded
+      if (wasActive && remaining.length > 0) await get().selectSession(remaining[0].id);
     } catch (err) {
       console.error('Delete session failed:', err);
       set({ chatError: `Delete session failed: ${getApiErrorMessage(err)}` });
@@ -1124,6 +1437,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       }
     } catch (err) {
+      if (isNoAnswer(err)) void get().checkConnection();
       set((state) => {
         const next: Partial<AppState> = { chatError: getApiErrorMessage(err) };
         if (state.activeSession && state.activeSession.id === sessionId) {
@@ -1143,7 +1457,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   // ── Global Notes & Semantic Search Defaults ──
-  globalNotes: [],
   driveNotes: [],
   loadingDriveNotes: false,
   searchResults: [],
@@ -1152,16 +1465,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setSearchQuery: (searchQuery) => set({ searchQuery }),
 
-  loadGlobalNotes: async () => {
-    try {
-      const notes = await fetchGlobalNotes();
-      set({ globalNotes: notes });
-    } catch (err) {
-      console.error('Failed to load global notes:', err);
-    }
-  },
-
   loadDriveNotes: async () => {
+    if (isAiOff()) return;
     set({ loadingDriveNotes: true });
     try {
       const notes = await fetchDriveNotes();
@@ -1174,7 +1479,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   performSemanticSearch: async (query: string, scope?: QueryScope) => {
-    if (!query.trim()) {
+    if (!query.trim() || isAiOff()) {
       set({ searchResults: [], isSearching: false });
       return;
     }
@@ -1203,3 +1508,20 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   clearSearchResults: () => set({ searchResults: [], searchQuery: '' }),
 }));
+
+// The library as last seen, for the next start without a connection
+let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+useAppStore.subscribe((state, before) => {
+  if (
+    state.books === before.books &&
+    state.folders === before.folders &&
+    state.syncData === before.syncData &&
+    state.indexingStatus === before.indexingStatus
+  ) return;
+  clearTimeout(snapshotTimer);
+  snapshotTimer = setTimeout(() => {
+    const { user, needsAuth, libraryFailed, loadingLibrary, books, folders, syncData, indexingStatus } = useAppStore.getState();
+    if (!user || needsAuth || libraryFailed || loadingLibrary) return;
+    void saveSnapshot({ user, books, folders, syncData, indexingStatus });
+  }, 1000);
+});

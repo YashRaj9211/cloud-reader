@@ -6,7 +6,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import FRONTEND_URL
 from app.middlewares import AuthenticationMiddleware, setup_prometheus_and_monitoring
 from app.routes import api_router
-from app.configs.kafka.config import get_kafka_producer, stop_kafka_producer
+from app.configs.kafka.config import stop_kafka_producer
+from app.services.google_drive_service import close_drive_client
 from app.pipeline.runner import start_pipeline_workers, stop_pipeline_workers
 
 logger = logging.getLogger(__name__)
@@ -16,12 +17,6 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     # Startup
     logger.info("Initializing Cloud PDF Reader backend...")
-    try:
-        await get_kafka_producer()
-        logger.info("Kafka producer initialized.")
-    except Exception as ke:
-        logger.warning("Kafka producer could not be started on startup: %s", ke)
-
     # Optional in-app worker runner (defaults to True for convenient single-process development)
     enable_in_app_workers = os.getenv("ENABLE_IN_APP_PIPELINE_WORKERS", "true").lower() in ("true", "1", "yes")
     if enable_in_app_workers:
@@ -45,6 +40,8 @@ async def lifespan(app: FastAPI):
         await stop_kafka_producer()
     except Exception as ke:
         logger.warning("Error stopping Kafka producer: %s", ke)
+
+    await close_drive_client()
 
 
 app = FastAPI(
@@ -85,6 +82,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # pdf.js needs these to load a PDF in ranges from another origin
+    expose_headers=["Accept-Ranges", "Content-Range", "Content-Length", "ETag"],
 )
 
 

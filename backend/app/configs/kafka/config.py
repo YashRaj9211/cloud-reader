@@ -38,12 +38,19 @@ async def get_kafka_producer() -> AIOKafkaProducer:
     if _producer is None:
         if AIOKafkaProducer is None:
             raise RuntimeError("aiokafka is not installed or available.")
-        _producer = AIOKafkaProducer(
+        producer = AIOKafkaProducer(
             bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
             value_serializer=lambda v: json.dumps(v).encode("utf-8"),
             max_request_size=20971520,  # 20MB to support large embedding payload vectors
+            compression_type="gzip",  # the broker's 1MB default limit applies after compression
         )
-        await _producer.start()
+        try:
+            await producer.start()
+        except BaseException:
+            # Keep no half-started singleton: the next call must be able to reconnect
+            await producer.stop()
+            raise
+        _producer = producer
     return _producer
 
 
@@ -72,7 +79,8 @@ def create_kafka_consumer(
         bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
         group_id=group_id,
         auto_offset_reset=auto_offset_reset,
-        enable_auto_commit=True,
+        enable_auto_commit=False,  # workers commit after processing, so a crash resumes the run
+        max_poll_interval_ms=3600000,  # parsing or OCR of one large book can take many minutes
         max_partition_fetch_bytes=20971520,  # 20MB fetch capacity
         value_deserializer=lambda v: json.loads(v.decode("utf-8"))
     )

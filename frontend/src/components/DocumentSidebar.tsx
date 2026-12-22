@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useRef, useState, useMemo } from "react";
 import {
   FileText,
   Trash2,
@@ -25,9 +25,12 @@ import {
   BookOpen,
   Loader2,
 } from "lucide-react";
+import { motion } from "motion/react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../store";
+import { spring, stagger, listItem } from "../lib/motion";
 import { FolderTree } from "./folders/FolderTree";
-import { IndexingProgressBar } from "./common/IndexingProgressBar";
+import { describeIndexing } from "../lib/indexing";
 import { Button } from "./ui/Button";
 
 export interface DocumentSidebarProps {
@@ -56,14 +59,54 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
     startIndexing,
     unindexBook,
     pollIndexingStatus,
-    globalNotes,
     driveNotes,
     loadingDriveNotes,
     loadDriveNotes,
     changePage,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      books: s.books,
+      activeBookId: s.activeBookId,
+      activeBookPage: s.activeBookPage,
+      syncData: s.syncData,
+      selectBook: s.selectBook,
+      uploadBook: s.uploadBook,
+      deleteBook: s.deleteBook,
+      user: s.user,
+      logout: s.logout,
+      darkMode: s.darkMode,
+      toggleDarkMode: s.toggleDarkMode,
+      activeSidebarTab: s.activeSidebarTab,
+      setActiveSidebarTab: s.setActiveSidebarTab,
+      activeFolderId: s.activeFolderId,
+      indexingStatus: s.indexingStatus,
+      startIndexing: s.startIndexing,
+      unindexBook: s.unindexBook,
+      pollIndexingStatus: s.pollIndexingStatus,
+      driveNotes: s.driveNotes,
+      loadingDriveNotes: s.loadingDriveNotes,
+      loadDriveNotes: s.loadDriveNotes,
+      changePage: s.changePage,
+    })),
+  );
 
   const [searchQuery, setSearchQuery] = useState("");
+
+  // All sticky notes of the library, newest first. They come with the library itself.
+  const stickyNotes = useMemo(
+    () =>
+      books
+        .flatMap((book) =>
+          (syncData.books[book.id]?.notes || []).map((note) => ({
+            ...note,
+            bookId: book.id,
+            bookTitle: book.name.replace(/\.[^/.]+$/, ""),
+          })),
+        )
+        .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")),
+    [books, syncData.books],
+  );
+  const activeBook = books.find((b) => b.id === activeBookId);
   const [isDragging, setIsDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -138,14 +181,14 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
   };
 
   return (
-    <div className="w-full sm:w-72 md:w-72 h-full flex flex-col border-r border-stone-200/60 dark:border-stone-800/60 bg-white/95 dark:bg-stone-900/95 backdrop-blur-xl text-stone-900 dark:text-stone-100 select-none">
+    <div className="w-full sm:w-72 md:w-[17.5rem] h-full flex flex-col bg-[var(--surface-muted)] border-r border-[var(--line)] overflow-hidden text-[var(--text)] select-none">
       {/* Top Header: Minimal Library title & actions */}
-      <div className="px-4 py-3 border-b border-stone-200/50 dark:border-stone-800/50 flex items-center justify-between">
+      <div className="h-11 px-4 border-b border-[var(--line)] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wider text-stone-400">
-            Library
+          <span className="font-display font-semibold text-[15px] tracking-tight text-[var(--text)]">
+            Documents
           </span>
-          <span className="text-[10px] font-mono text-stone-400 bg-stone-100 dark:bg-stone-800 px-1.5 py-0.5 rounded-full">
+          <span className="text-[11px] text-stone-400">
             {books.length}
           </span>
         </div>
@@ -155,7 +198,7 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
           <button
             onClick={() => fileInputRef.current?.click()}
             title="Upload PDF"
-            className="p-1.5 rounded-lg text-stone-500 hover:text-[#fa5d19] hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+            className="p-1.5 rounded-lg text-stone-500 hover:text-brand hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
           >
             <UploadCloud size={16} />
           </button>
@@ -188,36 +231,57 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
       </div>
 
       {/* Minimal Tabs: Files | Folders | Notes */}
-      <div className="flex items-center px-3 pt-2 pb-1 gap-1 border-b border-stone-200/40 dark:border-stone-800/40 text-xs">
+      <div className="flex items-stretch px-2 border-b border-[var(--line)] text-xs">
         <button
           onClick={() => setActiveSidebarTab("documents")}
-          className={`flex-1 py-1 px-2 rounded-lg text-center font-medium transition-all ${
+          className={`relative flex-1 py-2.5 text-center text-[13px] font-medium transition-colors ${
             activeSidebarTab === "documents"
-              ? "bg-stone-200/60 dark:bg-stone-800 text-stone-900 dark:text-white"
+              ? "text-brand"
               : "text-stone-400 hover:text-stone-700 dark:hover:text-stone-300"
           }`}
         >
-          Files
+          {activeSidebarTab === "documents" && (
+            <motion.span
+              layoutId="sidebar-tab"
+              transition={spring.snappy}
+              className="absolute inset-x-0 bottom-0 h-0.5 bg-brand"
+            />
+          )}
+          <span className="relative z-10">Files</span>
         </button>
         <button
           onClick={() => setActiveSidebarTab("folders")}
-          className={`flex-1 py-1 px-2 rounded-lg text-center font-medium transition-all ${
+          className={`relative flex-1 py-2.5 text-center text-[13px] font-medium transition-colors ${
             activeSidebarTab === "folders"
-              ? "bg-stone-200/60 dark:bg-stone-800 text-stone-900 dark:text-white"
+              ? "text-brand"
               : "text-stone-400 hover:text-stone-700 dark:hover:text-stone-300"
           }`}
         >
-          Folders
+          {activeSidebarTab === "folders" && (
+            <motion.span
+              layoutId="sidebar-tab"
+              transition={spring.snappy}
+              className="absolute inset-x-0 bottom-0 h-0.5 bg-brand"
+            />
+          )}
+          <span className="relative z-10">Folders</span>
         </button>
         <button
           onClick={() => setActiveSidebarTab("notes")}
-          className={`flex-1 py-1 px-2 rounded-lg text-center font-medium transition-all ${
+          className={`relative flex-1 py-2.5 text-center text-[13px] font-medium transition-colors ${
             activeSidebarTab === "notes"
-              ? "bg-stone-200/60 dark:bg-stone-800 text-stone-900 dark:text-white"
+              ? "text-brand"
               : "text-stone-400 hover:text-stone-700 dark:hover:text-stone-300"
           }`}
         >
-          Notes
+          {activeSidebarTab === "notes" && (
+            <motion.span
+              layoutId="sidebar-tab"
+              transition={spring.snappy}
+              className="absolute inset-x-0 bottom-0 h-0.5 bg-brand"
+            />
+          )}
+          <span className="relative z-10">Notes</span>
         </button>
       </div>
 
@@ -225,10 +289,10 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
       {activeSidebarTab === "documents" && (
         <>
           {/* Subtle Search bar */}
-          <div className="px-3 pt-2.5 pb-1">
+          <div className="px-4 py-3 border-b border-[var(--line)]">
             <div className="relative">
               <Search
-                className="absolute left-2.5 top-2 text-stone-400"
+                className="absolute left-3 top-[9px] text-stone-400"
                 size={13}
               />
               <input
@@ -236,7 +300,7 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                 placeholder="Filter files…"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full bg-stone-100/70 dark:bg-stone-800/50 rounded-lg pl-7 pr-3 py-1.5 text-xs text-stone-900 dark:text-stone-100 placeholder-stone-400 focus:outline-none focus:bg-white dark:focus:bg-stone-800 border border-transparent focus:border-stone-200 dark:focus:border-stone-700 transition-all"
+                className="w-full bg-[var(--surface)] rounded-md pl-8 pr-3 h-8 text-xs text-stone-900 dark:text-stone-100 placeholder-stone-400 focus:outline-none focus:bg-white dark:focus:bg-stone-800 border border-transparent focus:border-stone-200 dark:focus:border-stone-700 transition-all"
               />
             </div>
             {uploadError && (
@@ -247,7 +311,13 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
           </div>
 
           {/* Book List */}
-          <div className="flex-1 overflow-y-auto px-2 py-1 space-y-0.5">
+          <motion.div
+            key={`${activeFolderId}-${searchQuery === "" ? "all" : "f"}`}
+            variants={stagger()}
+            initial="hidden"
+            animate="show"
+            className="flex-1 overflow-y-auto"
+          >
             {filteredBooks.length === 0 ? (
               <div className="py-10 text-center flex flex-col items-center justify-center">
                 <FileText
@@ -264,92 +334,56 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                 const currentPage = isActive 
                   ? activeBookPage 
                   : (syncData?.books?.[book.id]?.currentPage || book.currentPage || 1);
-                const totalPages = book.totalPages || 1;
+                const totalPages = syncData.books[book.id]?.totalPages || book.totalPages || 1;
                 const percent = Math.min(
                   100,
                   Math.max(0, Math.round((currentPage / totalPages) * 100)),
                 );
 
-                // SVG Circle Progress calculation (radius = 9, circumference = 2 * PI * 9 ~= 56.55)
-                const radius = 9;
-                const circumference = 2 * Math.PI * radius;
-                const strokeDashoffset =
-                  circumference - (percent / 100) * circumference;
-
-                const bookStatus = indexingStatus[book.id];
-                const status = bookStatus?.status;
+                const indexing = describeIndexing(indexingStatus[book.id]);
 
                 return (
-                  <div
+                  <motion.div
                     key={book.id}
+                    variants={listItem}
+                    whileTap={{ scale: 0.985 }}
                     onClick={() => selectBook(book.id)}
-                    className={`group px-2.5 py-2 rounded-lg cursor-pointer flex items-center justify-between gap-2 transition-all ${
+                    className={`group relative pl-4 pr-2 py-3 cursor-pointer flex items-center justify-between gap-2 border-b border-[var(--line)] transition-colors ${
                       isActive
-                        ? "bg-stone-200/70 dark:bg-stone-800 text-stone-900 dark:text-white font-medium"
-                        : "text-stone-600 dark:text-stone-400 hover:bg-stone-100/80 dark:hover:bg-stone-850 hover:text-stone-900 dark:hover:text-stone-200"
+                        ? "bg-[var(--surface)]"
+                        : "hover:bg-[var(--surface-hover)]"
                     }`}
                   >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      <FileText
-                        size={14}
-                        className={`shrink-0 ${isActive ? "text-[#fa5d19]" : "text-stone-400"}`}
+                    {isActive && (
+                      <motion.span
+                        layoutId="book-active-bar"
+                        transition={spring.panel}
+                        className="absolute left-0 top-3 bottom-3 w-[3px] rounded-r bg-[var(--text)]"
                       />
-                      <span className="text-xs truncate" title={book.name}>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className={`text-[14px] font-medium leading-snug truncate ${isActive ? "text-[var(--text)]" : "text-stone-700 dark:text-stone-300"}`}
+                        title={book.name}
+                      >
                         {book.name.replace(/\.[^/.]+$/, "")}
-                      </span>
+                      </div>
+                      <div className={`text-[12px] truncate mt-0.5 text-[var(--text-muted)] tabular-nums`}>
+                        {totalPages > 1 ? `${totalPages} pages` : "PDF"}
+                        {indexing.phase === "ready" && " · AI"}
+                        {indexing.phase === "processing" && ` · indexing ${indexing.percent}%`}
+                        {indexing.phase === "restore" && <span title={indexing.detail}> · index outdated</span>}
+                        {indexing.phase === "failed" && <span className="text-rose-500" title={indexing.detail}> · index failed</span>}
+                      </div>
+                      <div className="h-[3px] mt-2 rounded-full bg-black/[.06] dark:bg-white/10 overflow-hidden">
+                        <div className="h-full rounded-full bg-[var(--text)]/70 transition-[width] duration-500" style={{ width: `${percent}%` }} />
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-0 shrink-0">
-                      {/* Reading progress: Circular progress + page fraction */}
-                      <div className="flex items-center gap-1 text-[10px] font-mono text-stone-400 group-hover:text-stone-600 dark:group-hover:text-stone-300 transition-colors">
-                        {book.totalPages && book.totalPages > 1 && (
-                          <span className="hidden sm:inline-block">
-                            {currentPage}/{totalPages}
-                          </span>
-                        )}
-
-                        {/* Circular Progress Gauge */}
-                        <div
-                          className="relative w-5 h-5 flex items-center justify-center"
-                          title={`${percent}% read (${currentPage}/${totalPages} pages)`}
-                        >
-                          <svg
-                            className="w-5 h-5 -rotate-90 transform"
-                            viewBox="0 0 24 24"
-                          >
-                            {/* Track */}
-                            <circle
-                              cx="12"
-                              cy="12"
-                              r={radius}
-                              stroke="currentColor"
-                              strokeWidth="2.5"
-                              fill="none"
-                              className="text-stone-200 dark:text-stone-700/60"
-                            />
-                            {/* Fill */}
-                            <circle
-                              cx="12"
-                              cy="12"
-                              r={radius}
-                              stroke="currentColor"
-                              strokeWidth="2.5"
-                              strokeDasharray={circumference}
-                              strokeDashoffset={strokeDashoffset}
-                              strokeLinecap="round"
-                              fill="none"
-                              className={
-                                isActive
-                                  ? "text-[#fa5d19]"
-                                  : "text-stone-400 dark:text-stone-500"
-                              }
-                            />
-                          </svg>
-                          <span className="absolute text-[7.5px] font-mono font-medium leading-none">
-                            {percent}
-                          </span>
-                        </div>
-                      </div>
+                      <span className="text-[11px] text-stone-400 tabular-nums pr-1" title={`${percent}% read`}>
+                        {currentPage}
+                      </span>
 
                       {/* Three-dot context menu */}
                       <div className="relative -mr-1">
@@ -387,7 +421,7 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                               className="absolute right-0 top-full mt-1 w-36 py-1 bg-white dark:bg-stone-850 rounded-lg shadow-xl border border-stone-200/90 dark:border-stone-700/90 z-50 text-xs animate-in fade-in zoom-in-95 duration-100"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              {status === "INDEXED" ? (
+                              {indexing.phase === "ready" ? (
                                 <button
                                   onClick={() => {
                                     setOpenMenuBookId(null);
@@ -403,21 +437,20 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                                 </button>
                               ) : (
                                 <button
-                                  disabled={status === "PROCESSING"}
+                                  disabled={indexing.phase === "processing"}
+                                  title={indexing.detail}
                                   onClick={() => {
                                     setOpenMenuBookId(null);
-                                    startIndexing(book.id, status === "FAILED");
+                                    startIndexing(book.id);
                                   }}
                                   className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200 transition-colors"
                                 >
                                   <Sparkles
                                     size={13}
-                                    className="text-[#fa5d19] shrink-0"
+                                    className="text-brand shrink-0"
                                   />
                                   <span>
-                                    {status === "PROCESSING"
-                                      ? "Indexing in progress…"
-                                      : "Index for AI"}
+                                    {indexing.phase === "unknown" ? "Index for AI" : indexing.label}
                                   </span>
                                 </button>
                               )}
@@ -439,11 +472,11 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                         )}
                       </div>
                     </div>
-                  </div>
+                  </motion.div>
                 );
               })
             )}
-          </div>
+          </motion.div>
         </>
       )}
 
@@ -460,22 +493,22 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
           {/* Section 1: AI Generated Notes by Document */}
           <div className="space-y-2">
             <div className="flex items-center justify-between px-1">
-              <span className="text-[10px] font-semibold text-stone-400 uppercase tracking-wider">
+              <span className="text-[12px] font-medium text-[var(--text-muted)]">
                 Document Notes (AI)
               </span>
               <button
                 onClick={() => loadDriveNotes()}
                 disabled={loadingDriveNotes}
                 title="Refresh notes from Google Drive"
-                className="p-1 rounded text-stone-400 hover:text-[#fa5d19] hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+                className="p-1 rounded text-stone-400 hover:text-brand hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
               >
-                <RefreshCw size={12} className={loadingDriveNotes ? "animate-spin text-[#fa5d19]" : ""} />
+                <RefreshCw size={12} className={loadingDriveNotes ? "animate-spin text-brand" : ""} />
               </button>
             </div>
 
             {loadingDriveNotes && driveNotes.length === 0 ? (
               <div className="flex items-center justify-center py-6 text-stone-400 gap-2">
-                <Loader2 size={16} className="animate-spin text-[#fa5d19]" />
+                <Loader2 size={16} className="animate-spin text-brand" />
                 <span className="text-xs">Loading notes from Drive…</span>
               </div>
             ) : driveNotes.length === 0 ? (
@@ -506,7 +539,7 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                           ) : (
                             <ChevronRight size={14} className="text-stone-400 shrink-0" />
                           )}
-                          <FolderIcon size={14} className="text-[#fa5d19] shrink-0" />
+                          <FolderIcon size={14} className="text-brand shrink-0" />
                           <span className="font-semibold text-stone-800 dark:text-stone-200 text-xs truncate">
                             {group.document_name}
                           </span>
@@ -527,7 +560,7 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                             group.notes.map((note) => (
                               <div
                                 key={note.id}
-                                className="group p-2 rounded-lg bg-white dark:bg-stone-900 border border-stone-200/60 dark:border-stone-800 hover:border-[#fa5d19]/40 hover:shadow-xs transition-all flex items-center justify-between gap-2"
+                                className="group p-2 rounded-lg bg-white dark:bg-stone-900 border border-stone-200/60 dark:border-stone-800 hover:border-brand/40 hover:shadow-xs transition-all flex items-center justify-between gap-2"
                               >
                                 <div
                                   onClick={() => selectBook(note.id)}
@@ -536,7 +569,7 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                                 >
                                   <div className="flex items-center gap-1.5">
                                     <FileText size={13} className="text-emerald-500 shrink-0" />
-                                    <span className="font-medium text-stone-800 dark:text-stone-200 truncate group-hover:text-[#fa5d19] transition-colors text-xs">
+                                    <span className="font-medium text-stone-800 dark:text-stone-200 truncate group-hover:text-brand transition-colors text-xs">
                                       {note.title}
                                     </span>
                                   </div>
@@ -556,7 +589,7 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
                                   <button
                                     onClick={() => selectBook(note.id)}
                                     title="Open note in reader"
-                                    className="p-1 rounded text-stone-400 hover:text-[#fa5d19] hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+                                    className="p-1 rounded text-stone-400 hover:text-brand hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
                                   >
                                     <BookOpen size={13} />
                                   </button>
@@ -588,17 +621,17 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
 
           {/* Section 2: Page Sticky Notes */}
           <div className="space-y-2 pt-2 border-t border-stone-200/50 dark:border-stone-800/50">
-            <div className="text-[10px] font-semibold text-stone-400 uppercase tracking-wider px-1">
-              Sticky Notes ({globalNotes.length})
+            <div className="text-[12px] font-medium text-[var(--text-muted)] px-1">
+              Sticky Notes ({stickyNotes.length})
             </div>
-            {globalNotes.length === 0 ? (
+            {stickyNotes.length === 0 ? (
               <p className="text-stone-400 text-center py-4 text-xs">
                 No sticky notes added yet. Click Sticky Note while viewing any page to annotate!
               </p>
             ) : (
-              globalNotes.map((note) => (
+              stickyNotes.map((note) => (
                 <div
-                  key={note.id}
+                  key={`${note.bookId}-${note.id}`}
                   onClick={() => {
                     selectBook(note.bookId);
                     changePage(note.page);
@@ -620,38 +653,6 @@ export const DocumentSidebar: React.FC<DocumentSidebarProps> = ({
       )}
 
       {/* User Session Profile Footer */}
-      {user && (
-        <div className="px-3 py-2.5 border-t border-stone-200/50 dark:border-stone-800/50 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            {user.picture ? (
-              <img
-                src={user.picture}
-                alt={user.name || "Avatar"}
-                referrerPolicy="no-referrer"
-                className="w-7 h-7 rounded-full object-cover ring-1 ring-stone-200 dark:ring-stone-700 shrink-0"
-              />
-            ) : (
-              <div className="w-7 h-7 rounded-full bg-[#fa5d19] flex items-center justify-center text-white text-xs font-semibold shrink-0">
-                <User size={13} />
-              </div>
-            )}
-
-            <div className="min-w-0">
-              <p className="text-xs font-medium truncate text-stone-800 dark:text-stone-200">
-                {user.name || "User"}
-              </p>
-            </div>
-          </div>
-
-          <button
-            onClick={logout}
-            className="p-1.5 rounded-lg text-stone-400 hover:text-red-500 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
-            title="Log out"
-          >
-            <LogOut size={14} />
-          </button>
-        </div>
-      )}
     </div>
   );
 };

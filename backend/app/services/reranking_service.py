@@ -29,6 +29,7 @@ API Reference (from NVIDIA):
 Falls back gracefully if the reranking endpoint is not configured or
 returns an error — returns the original ChromaDB-ranked list truncated to top_n.
 """
+import logging
 from typing import List, Dict, Any, Optional
 
 import httpx
@@ -46,6 +47,8 @@ from app.config import (
     RAG_RERANK_TOP_N,
 )
 
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -82,7 +85,7 @@ def _call_nvidia_rerank(query: str, passages: List[str]) -> List[float]:
         "passages": [{"text": p} for p in passages],
     }
 
-    with httpx.Client(timeout=30.0) as client:
+    with httpx.Client(timeout=10.0) as client:
         response = client.post(RERANK_INVOKE_URL, headers=headers, json=payload)
         response.raise_for_status()
 
@@ -150,6 +153,7 @@ def rerank_chunks(
         )
         return sorted_chunks[:top_n]
 
-    except Exception:
+    except Exception as e:
         # Graceful fallback: original ChromaDB ranking, truncated
+        logger.warning("Reranking failed, using vector order: %s", e)
         return chunks[:top_n]

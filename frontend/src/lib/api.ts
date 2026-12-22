@@ -10,7 +10,8 @@ import {
   FolderDetailResponse,
   FolderResponse,
   FolderUpdatePayload,
-  GlobalNoteItem,
+  LibraryResponse,
+  PdfSource,
   QueryRequest,
   QueryResponse,
   SendMessageResponse,
@@ -19,7 +20,15 @@ import {
   DocumentNotesGroup,
 } from '../types';
 
+import * as drive from './drive';
+import { getDriveToken } from './googleAccess';
+import { loadPdf, storePdf } from './localStore';
+import { mergeProgress } from './mergeProgress';
+import { getConnection, isGatewayStatus, isServerUp, reportServerTrouble, ServerDownError } from './connection';
+
 const API_BASE = import.meta.env.VITE_API_URL || '';
+/** The backend is not in use: the functions below then go to Google Drive themselves */
+const isDirect = () => getConnection() !== 'server';
 export const SESSION_TOKEN_KEY = 'cloud_pdf_session_token';
 
 export function getStoredSessionToken(): string | null {
@@ -64,15 +73,22 @@ apiClient.interceptors.response.use(
     if (error.response?.status === 401) {
       const url = error.config?.url || '';
       if (!url.includes('/api/auth/me')) {
-        setStoredSessionToken(null);
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('cloud_pdf:auth_expired'));
-        }
+        notifyAuthExpired();
       }
+    } else if (!axios.isCancel(error) && isNoAnswer(error)) {
+      reportServerTrouble();
     }
     return Promise.reject(error);
   }
 );
+
+/** The request failed without the backend itself having answered */
+export function isNoAnswer(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) return error instanceof TypeError; // fetch without a connection
+  const status = error.response?.status;
+  // The dev proxy answers 500 with an empty text body when nothing listens behind it
+  return isGatewayStatus(status) || (status === 500 && typeof error.response?.data === 'string');
+}
 
 // Helper for extracting clean error message
 export function getApiErrorMessage(error: unknown): string {
@@ -115,13 +131,19 @@ export async function getGoogleAuthUrl(redirectUri?: string, state?: string): Pr
   return data.url;
 }
 
+/** Throws a ServerDownError when the backend does not answer: that says nothing about the session */
 export async function checkAuthSession(): Promise<{ authenticated: boolean; user?: User }> {
+  // Asked at the same time, so a hanging server costs one timeout and not two
+  const isUp = isServerUp();
   try {
-    const { data } = await apiClient.get<{ authenticated: boolean; user?: User }>('/api/auth/me');
-    return data;
-  } catch {
-    return { authenticated: false };
+    const { data } = await apiClient.get<{ authenticated: boolean; user?: User }>('/api/auth/me', { timeout: 8000 });
+    // A static host may answer unknown paths with the app's own page
+    if (typeof data?.authenticated === 'boolean') return data;
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response?.status === 401) return { authenticated: false };
   }
+  if (!(await isUp)) throw new ServerDownError();
+  return { authenticated: false };
 }
 
 export async function fetchUserProfile(): Promise<User> {
@@ -152,7 +174,7 @@ export async function loginWithToken(payload: {
 
 export async function logoutUser(): Promise<void> {
   try {
-    await apiClient.post('/api/auth/logout');
+    if (!isDirect()) await apiClient.post('/api/auth/logout');
   } finally {
     setStoredSessionToken(null);
   }
@@ -161,12 +183,14 @@ export async function logoutUser(): Promise<void> {
 // ── Directories & Folders API ────────────────────────────────────────────────
 
 export async function fetchDirectories(parentId?: string): Promise<FolderResponse[]> {
+  if (isDirect()) return drive.fetchFolders();
   const params = parentId ? { parent_id: parentId } : undefined;
   const { data } = await apiClient.get<FolderResponse[]>('/api/directories', { params });
   return data;
 }
 
 export async function createDirectory(payload: FolderCreatePayload): Promise<FolderResponse> {
+  if (isDirect()) return drive.createFolder(payload.name, payload.parent_folder_id);
   const { data } = await apiClient.post<FolderResponse>('/api/directories', payload);
   return data;
 }
@@ -180,6 +204,7 @@ export async function updateDirectory(
   directoryId: string,
   payload: FolderUpdatePayload
 ): Promise<FolderResponse> {
+  if (isDirect() && payload.name) return drive.renameFolder(directoryId, payload.name);
   const { data } = await apiClient.patch<FolderResponse>(
     `/api/directories/${directoryId}`,
     payload
@@ -188,6 +213,7 @@ export async function updateDirectory(
 }
 
 export async function deleteDirectory(directoryId: string): Promise<{ message: string }> {
+  if (isDirect()) return drive.deleteFolder(directoryId).then(() => ({ message: 'ok' }));
   const { data } = await apiClient.delete<{ message: string }>(`/api/directories/${directoryId}`);
   return data;
 }
@@ -201,6 +227,7 @@ export async function moveBookToDirectory(
   directoryId: string,
   bookId: string
 ): Promise<{ message: string }> {
+  if (isDirect()) return drive.moveToFolder(bookId, directoryId).then(() => ({ message: 'ok' }));
   const { data } = await apiClient.post<{ message: string }>(
     `/api/directories/${directoryId}/books/${bookId}`
   );
@@ -211,6 +238,7 @@ export async function removeBookFromDirectory(
   directoryId: string,
   bookId: string
 ): Promise<{ message: string }> {
+  if (isDirect()) return drive.removeFromFolder(bookId, directoryId).then(() => ({ message: 'ok' }));
   const { data } = await apiClient.delete<{ message: string }>(
     `/api/directories/${directoryId}/books/${bookId}`
   );
@@ -219,17 +247,55 @@ export async function removeBookFromDirectory(
 
 // ── Books & Drive API ────────────────────────────────────────────────────────
 
-export async function fetchLibrary(): Promise<{
-  books: Book[];
-  syncData: SyncData;
-  syncFileId?: string;
-}> {
-  const { data } = await apiClient.get<{
-    books: Book[];
-    syncData: SyncData;
-    syncFileId?: string;
-  }>('/api/books');
+export async function fetchLibrary(): Promise<LibraryResponse> {
+  if (isDirect()) return drive.loadLibrary();
+  const { data } = await apiClient.get<LibraryResponse>('/api/books');
   return data;
+}
+
+/**
+ * Where the reader gets a PDF: from this device if it is kept here, else from the backend
+ * (pdf.js loads it in ranges, so the first page shows early), else whole from Google Drive.
+ */
+export function getPdfSource(book: Pick<Book, 'id' | 'contentHash'>): PdfSource {
+  const source: PdfSource = {
+    url: '',
+    httpHeaders: {},
+    open: async (onProgress) => {
+      const stored = await loadPdf(book.id, book.contentHash);
+      source.isRemote = !stored && !isDirect();
+      if (stored) return { url: URL.createObjectURL(stored), httpHeaders: {} };
+      if (source.isRemote) {
+        const token = getStoredSessionToken();
+        const version = book.contentHash ? `?v=${encodeURIComponent(book.contentHash)}` : '';
+        return {
+          url: `${API_BASE || window.location.origin}/api/books/${encodeURIComponent(book.id)}/content${version}`,
+          httpHeaders: token ? { Authorization: `Bearer ${token}` } : {},
+        };
+      }
+      if (!getDriveToken()) {
+        throw new Error('This document is not kept on this device. Connect Google Drive to open it.');
+      }
+      const file = await drive.downloadPdf(book.id, onProgress);
+      void storePdf(book.id, book.contentHash, file);
+      return { url: URL.createObjectURL(file), httpHeaders: {} };
+    },
+  };
+  return source;
+}
+
+/** The whole file, to keep it on this device */
+export async function fetchPdfFile(book: Pick<Book, 'id' | 'contentHash'>): Promise<Blob> {
+  const stored = await loadPdf(book.id, book.contentHash);
+  if (stored) return stored;
+  if (isDirect()) return drive.downloadPdf(book.id);
+  return new Blob([await fetchBookBytes(book.id)], { type: 'application/pdf' });
+}
+
+/** Signs the user out of the UI; also used by requests that bypass axios. */
+export function notifyAuthExpired(): void {
+  setStoredSessionToken(null);
+  window.dispatchEvent(new CustomEvent('cloud_pdf:auth_expired'));
 }
 
 export async function fetchBookBytes(bookId: string): Promise<ArrayBuffer> {
@@ -240,6 +306,7 @@ export async function fetchBookBytes(bookId: string): Promise<ArrayBuffer> {
 }
 
 export async function uploadBookFile(file: File): Promise<Book> {
+  if (isDirect()) return drive.uploadPdf(file);
   const formData = new FormData();
   formData.append('file', file);
 
@@ -250,18 +317,23 @@ export async function uploadBookFile(file: File): Promise<Book> {
 }
 
 export async function deleteBookFile(bookId: string): Promise<void> {
+  if (isDirect()) return drive.deletePdf(bookId);
   await apiClient.delete(`/api/books/${bookId}`);
 }
 
+/**
+ * Saves a document's page and annotations and returns what is stored now. `base` is the
+ * version `progress` started from: without the backend, changes that another device made
+ * in the meantime are merged in.
+ */
 export async function updateBookProgress(
   bookId: string,
-  progress: BookProgress
+  progress: BookProgress,
+  base: BookProgress | null = null
 ): Promise<BookProgress> {
-  const { data } = await apiClient.patch<BookProgress>(
-    `/api/books/${bookId}/progress`,
-    progress
-  );
-  return data;
+  if (isDirect()) return drive.saveProgress(bookId, (stored) => mergeProgress(base, progress, stored));
+  await apiClient.patch(`/api/books/${bookId}/progress`, progress);
+  return progress;
 }
 
 // ── Indexing & Markdown API ──────────────────────────────────────────────────
@@ -281,13 +353,6 @@ export async function triggerBookIndex(
 export async function fetchBookIndexStatus(bookId: string): Promise<DocumentProcessingResponse> {
   const { data } = await apiClient.get<DocumentProcessingResponse>(
     `/api/books/${bookId}/index-status`
-  );
-  return data;
-}
-
-export async function fetchBulkIndexStatuses(): Promise<Record<string, DocumentProcessingResponse>> {
-  const { data } = await apiClient.get<Record<string, DocumentProcessingResponse>>(
-    '/api/books/index-statuses'
   );
   return data;
 }
@@ -361,8 +426,7 @@ export async function* sendChatMessageStream(
 
   if (!res.ok) {
     if (res.status === 401) {
-      setStoredSessionToken(null);
-      window.dispatchEvent(new CustomEvent('cloud_pdf:auth_expired'));
+      notifyAuthExpired();
     }
     let detail = res.statusText;
     try {
@@ -416,15 +480,6 @@ export async function fetchSyncData(): Promise<SyncData> {
 export async function saveSyncData(syncData: SyncData): Promise<SyncData> {
   const { data } = await apiClient.put<SyncData>('/api/sync', syncData);
   return data;
-}
-
-export async function fetchGlobalNotes(): Promise<GlobalNoteItem[]> {
-  try {
-    const { data } = await apiClient.get<GlobalNoteItem[]>('/api/notes');
-    return data;
-  } catch {
-    return [];
-  }
 }
 
 // ── Legacy / BookAIPanel RAG API Compatibility ──────────────────────────────

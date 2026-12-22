@@ -22,3 +22,4 @@ google-adk>=2.8.0
 google-genai>=2.20.0
 litellm>=1.50.0
 tenacity>=8.5.0
+numpy>=2.0

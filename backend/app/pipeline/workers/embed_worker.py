@@ -2,7 +2,7 @@ import asyncio
 import logging
 from typing import List, Optional
 
-from app.configs.kafka.config import create_kafka_consumer
+from app.pipeline.workers.base import run_worker
 from app.pipeline.constants import (
     TOPIC_PDF_CHUNKED,
     TOPIC_PDF_EMBEDDED,
@@ -15,6 +15,9 @@ from app.pipeline.schemas import (
     EmbeddedChunkPayload,
 )
 from app.pipeline.producer import publish_event, publish_to_dlq
+from app.config import EMBEDDING_MODEL
+from app.pipeline.state import is_active_run
+from app.services.document_storage_service import document_storage_service
 from app.services.embedding_service import embedding_service
 
 logger = logging.getLogger(__name__)
@@ -38,21 +41,29 @@ async def process_embed_message(event_data: dict) -> None:
 
         texts = [c.document for c in chunks]
 
-        # Generate embeddings in threadpool to keep asyncio loop responsive
-        loop = asyncio.get_running_loop()
-        embeddings: List[List[float]] = []
+        if not await asyncio.to_thread(is_active_run, doc_id, chunk_event.run_id):
+            logger.info("[EmbedWorker] Run for doc %s is no longer active, skipping.", doc_id)
+            return
 
-        # Sub-batch embeddings if larger than EMBEDDING_BATCH_SIZE
-        for i in range(0, len(texts), EMBEDDING_BATCH_SIZE):
-            sub_texts = texts[i : i + EMBEDDING_BATCH_SIZE]
-            sub_embeddings = await loop.run_in_executor(
-                None, embedding_service.embed_documents, sub_texts
-            )
-            embeddings.extend(sub_embeddings)
-
-        if len(embeddings) != len(chunks):
-            raise ValueError(
-                f"Embedding count mismatch: expected {len(chunks)}, got {len(embeddings)}"
+        # Vectors of an unchanged batch come from disk: rebuilding an index costs no API calls
+        embeddings = await asyncio.to_thread(
+            document_storage_service.load_embeddings, user_id, doc_id, EMBEDDING_MODEL, texts
+        )
+        if embeddings is None:
+            embeddings = []
+            for i in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+                embeddings.extend(
+                    await asyncio.to_thread(
+                        embedding_service.embed_documents, texts[i : i + EMBEDDING_BATCH_SIZE]
+                    )
+                )
+            if len(embeddings) != len(chunks):
+                raise ValueError(
+                    f"Embedding count mismatch: expected {len(chunks)}, got {len(embeddings)}"
+                )
+            await asyncio.to_thread(
+                document_storage_service.save_embeddings,
+                user_id, doc_id, EMBEDDING_MODEL, texts, embeddings,
             )
 
         # Pair chunks with embeddings
@@ -78,6 +89,7 @@ async def process_embed_message(event_data: dict) -> None:
             batch_index=chunk_event.batch_index,
             total_batches=chunk_event.total_batches,
             total_chunks=chunk_event.total_chunks,
+            run_id=chunk_event.run_id,
         )
         await publish_event(TOPIC_PDF_EMBEDDED, next_event, key=doc_id)
         logger.info(
@@ -98,21 +110,4 @@ async def process_embed_message(event_data: dict) -> None:
 
 async def run_embed_worker(stop_event: Optional[asyncio.Event] = None) -> None:
     """Kafka Consumer Loop for Stage 4 (Embed)."""
-    consumer = create_kafka_consumer(
-        topic=TOPIC_PDF_CHUNKED,
-        group_id=GROUP_EMBED,
-    )
-    await consumer.start()
-    logger.info("EmbedWorker consumer started on topic [%s]", TOPIC_PDF_CHUNKED)
-
-    try:
-        while stop_event is None or not stop_event.is_set():
-            msg_batch = await consumer.getmany(timeout_ms=1000, max_records=5)
-            for topic_partition, messages in msg_batch.items():
-                for message in messages:
-                    await process_embed_message(message.value)
-    except asyncio.CancelledError:
-        logger.info("EmbedWorker cancelled.")
-    finally:
-        await consumer.stop()
-        logger.info("EmbedWorker consumer stopped.")
+    await run_worker("EmbedWorker", TOPIC_PDF_CHUNKED, GROUP_EMBED, process_embed_message, stop_event)

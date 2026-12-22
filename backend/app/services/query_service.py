@@ -13,9 +13,14 @@ from app.schema.chat import (
 )
 from app.schema.enums import ScopeType
 from app.services.embedding_service import embedding_service
+from app.services.google_drive_service import google_drive_service
+from app.services.reranking_service import rerank_chunks
 from app.services.vector_store_service import SearchResult, vector_store_service
 
 logger = logging.getLogger(__name__)
+
+# Passages fetched from the vector store before reranking
+RAG_CANDIDATES = 30
 
 
 class QueryService:
@@ -30,6 +35,7 @@ class QueryService:
         scope: QueryScope,
         user_id: str,
         db: Session,
+        access_token: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Validates scope ownership against PostgreSQL and builds Chroma metadata filter.
@@ -57,7 +63,7 @@ class QueryService:
             if not doc:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Document with ID '{scope.id}' not found or does not belong to user.",
+                    detail="This document has not been indexed yet. Use \"Index for AI\" first.",
                 )
             return {
                 "$and": [
@@ -104,23 +110,30 @@ class QueryService:
                 .filter(Folder.id == scope.id, Folder.user_id == user_id)
                 .first()
             )
-            if not folder:
+            if folder:
+                doc_links = (
+                    db.query(DocumentFolder.document_id)
+                    .filter(DocumentFolder.folder_id == folder.id)
+                    .all()
+                )
+            elif access_token:
+                # The folders shown in the UI are Google Drive folders
+                drive_ids = google_drive_service.list_folder_pdf_ids_sync(access_token, scope.id)
+                doc_links = (
+                    db.query(Document.id)
+                    .filter(Document.user_id == user_id, Document.google_drive_file_id.in_(drive_ids))
+                    .all()
+                )
+            else:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Folder with ID '{scope.id}' not found or does not belong to user.",
                 )
-
-            # Query document IDs belonging to this folder from PostgreSQL
-            doc_links = (
-                db.query(DocumentFolder.document_id)
-                .filter(DocumentFolder.folder_id == folder.id)
-                .all()
-            )
             document_ids = [row[0] for row in doc_links]
 
             # If folder has no documents, return None to short-circuit search
             if not document_ids:
-                logger.info("Folder %s has no documents linked; returning empty results.", folder.id)
+                logger.info("Folder %s has no indexed documents; returning empty results.", scope.id)
                 return None
 
             return {
@@ -142,13 +155,15 @@ class QueryService:
         user_id: str,
         db: Session,
         n_results: int = 5,
+        access_token: Optional[str] = None,
     ) -> QueryResponse:
         """
         Executes unified query flow:
         1. Validate ownership & build metadata filter
         2. Generate query embedding
-        3. Search vector store
-        4. Return formatted results
+        3. Search vector store for a wide set of candidates
+        4. Rerank them against the query and return the best n_results
+        Blocks on network calls; async callers must use asyncio.to_thread.
         """
         if not query_text.strip():
             raise HTTPException(
@@ -157,7 +172,7 @@ class QueryService:
             )
 
         where_filter = self._build_scope_filter_and_validate(
-            scope=scope, user_id=user_id, db=db
+            scope=scope, user_id=user_id, db=db, access_token=access_token
         )
 
         # Empty folder fast path
@@ -171,8 +186,16 @@ class QueryService:
         search_results: List[SearchResult] = vector_store_service.search(
             query_embedding=query_embedding,
             where=where_filter,
-            n_results=n_results,
+            n_results=max(n_results, RAG_CANDIDATES),
         )
+        # Embedding similarity finds candidates; the cross-encoder reads query and passage
+        # together and orders them far better. Falls back to vector order on any error.
+        ranked = rerank_chunks(
+            query_text,
+            [{"text": r.document, "result": r} for r in search_results],
+            top_n=n_results,
+        )
+        search_results = [item["result"] for item in ranked]
 
         formatted_results = [
             QueryChunkResult(

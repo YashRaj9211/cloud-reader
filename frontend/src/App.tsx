@@ -1,8 +1,14 @@
-import React, { useEffect, Component, ReactNode, ErrorInfo } from 'react';
+import React, { useEffect, Component, ReactNode, ErrorInfo, lazy, Suspense } from 'react';
 import { useAppStore } from './store';
 import LoadingScreen from './components/LoadingScreen';
-import SignInScreen from './components/SignInScreen';
-import { MainDashboard } from './components/MainDashboard';
+import UpdateNotice from './components/UpdateNotice';
+import './lib/install'; // listens for the install offer, which comes once and early
+
+// Signed-out visitors never download the dashboard, and signed-in ones skip the sign-in page
+const SignInScreen = lazy(() => import('./components/SignInScreen'));
+const MainDashboard = lazy(() =>
+  import('./components/MainDashboard').then((m) => ({ default: m.MainDashboard })),
+);
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -32,23 +38,24 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen w-screen flex flex-col items-center justify-center p-6 bg-stone-900 text-white font-mono text-xs select-text">
-          <div className="max-w-2xl w-full bg-stone-950 p-6 rounded-2xl border border-red-500/40 shadow-2xl">
-            <h2 className="text-base font-bold text-red-400 mb-2 flex items-center gap-2">
-              ⚠️ Application Rendering Error
-            </h2>
-            <p className="text-stone-300 font-semibold mb-4">
-              {this.state.error?.message || 'An unexpected rendering error occurred.'}
+        <div className="library-paper min-h-dvh w-full grid place-items-center px-5 py-12 text-[var(--text)]" role="alert">
+          <div className="w-full max-w-lg">
+            <h1 className="font-display font-bold text-[44px] sm:text-[60px] leading-[.95] tracking-[-0.045em]">Something broke</h1>
+            <p className="mt-4 text-[17px] leading-relaxed text-[var(--text-muted)]">
+              This page ran into an error. Reload to carry on; your documents are safe in your Google Drive.
             </p>
-            <pre className="bg-black/50 p-3 rounded-lg overflow-auto max-h-60 text-[11px] text-red-300 whitespace-pre-wrap mb-4">
-              {this.state.error?.stack || ''}
-            </pre>
             <button
               onClick={() => window.location.reload()}
-              className="px-4 py-2 bg-[#fa5d19] hover:bg-[#e44e0e] text-white font-sans font-semibold rounded-lg transition-colors cursor-pointer"
+              className="mt-7 h-12 px-6 rounded-full bg-[#16150f] dark:bg-white text-white dark:text-black text-[15px] font-medium cursor-pointer active:scale-[.98] transition-transform"
             >
-              Reload Page
+              Reload
             </button>
+            <details className="mt-8 text-[14px] text-[var(--text-muted)]">
+              <summary className="cursor-pointer">Technical details</summary>
+              <pre className="mt-3 max-h-60 overflow-auto rounded-2xl bg-black/[.05] dark:bg-white/[.06] p-4 font-mono text-[12px] whitespace-pre-wrap select-text">
+                {this.state.error?.stack || this.state.error?.message || 'Unknown error'}
+              </pre>
+            </details>
           </div>
         </div>
       );
@@ -58,7 +65,9 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
 }
 
 function AppContent() {
-  const { needsAuth, loadingInit, initAuth } = useAppStore();
+  const needsAuth = useAppStore((s) => s.needsAuth);
+  const loadingInit = useAppStore((s) => s.loadingInit);
+  const initAuth = useAppStore((s) => s.initAuth);
 
   useEffect(() => {
     initAuth();
@@ -68,17 +77,18 @@ function AppContent() {
     return <LoadingScreen />;
   }
 
-  if (needsAuth) {
-    return <SignInScreen />;
-  }
-
-  return <MainDashboard />;
+  return (
+    <Suspense fallback={<LoadingScreen />}>
+      {needsAuth ? <SignInScreen /> : <MainDashboard />}
+    </Suspense>
+  );
 }
 
 export default function App() {
   return (
     <ErrorBoundary>
       <AppContent />
+      <UpdateNotice />
     </ErrorBoundary>
   );
 }

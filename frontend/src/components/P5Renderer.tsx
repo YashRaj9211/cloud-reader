@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback, memo } from 'react';
 import { createPortal } from 'react-dom';
 import { Play, Pause, RotateCcw, Maximize2, X, Code2, Copy, Check, Sparkles, AlertCircle, Sliders } from 'lucide-react';
 import { useAppStore } from '../store';
+import { useShallow } from 'zustand/react/shallow';
 
 interface P5RendererProps {
   code: string;
@@ -22,7 +23,9 @@ const P5Renderer = memo(function P5Renderer({ code }: P5RendererProps) {
     .replace(/\n?```\s*$/, '')
     .trim();
 
-  const { setActiveAnimation, setAnimationStudioOpen, activeBookPage, activeBookId } = useAppStore();
+  const { setActiveAnimation, setAnimationStudioOpen, activeBookPage, activeBookId } = useAppStore(
+    useShallow((s) => ({ setActiveAnimation: s.setActiveAnimation, setAnimationStudioOpen: s.setAnimationStudioOpen, activeBookPage: s.activeBookPage, activeBookId: s.activeBookId })),
+  );
 
   const titleMatch = cleanCode.match(/\/\/\s*(?:Title:|Topic:)?\s*([^\n\r]+)/i);
   const detectedTitle = titleMatch ? titleMatch[1].trim() : 'Dynamic Concept Simulation';

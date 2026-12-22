@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 from app.configs.chroma import get_document_chunks_collection
 
 logger = logging.getLogger(__name__)
@@ -46,14 +46,22 @@ class VectorStoreService:
     Tenant isolation and scoped queries are strictly enforced using metadata filters.
     """
 
-    def __init__(self):
-        self._collection = None
+    def _run(self, operation: Callable[[Any], Any]) -> Any:
+        """
+        Runs an operation on the collection. The cached handle holds the collection's
+        UUID, which is gone once ChromaDB was recreated, so look it up again once
+        before giving up.
+        """
+        from chromadb.errors import NotFoundError
 
-    @property
-    def collection(self):
-        if self._collection is None:
-            self._collection = get_document_chunks_collection()
-        return self._collection
+        try:
+            return operation(get_document_chunks_collection())
+        except NotFoundError:
+            return operation(get_document_chunks_collection(refresh=True))
+
+    @staticmethod
+    def _document_filter(document_id: str, user_id: str) -> Dict[str, Any]:
+        return {"$and": [{"user_id": {"$eq": user_id}}, {"document_id": {"$eq": document_id}}]}
 
     def upsert_chunks(self, chunks: List[ChunkDocument], batch_size: int = 250) -> None:
         """
@@ -63,7 +71,6 @@ class VectorStoreService:
         if not chunks:
             return
 
-        col = self.collection
         total = len(chunks)
 
         for i in range(0, total, batch_size):
@@ -81,22 +88,16 @@ class VectorStoreService:
             if len(embeddings) == len(batch):
                 kwargs["embeddings"] = embeddings
 
-            col.upsert(**kwargs)
+            self._run(lambda col: col.upsert(**kwargs))
             logger.info("Upserted %d/%d chunks into document_chunks collection", min(i + batch_size, total), total)
 
     def delete_chunks_by_document(self, document_id: str, user_id: str) -> None:
         """
         Deletes all chunks belonging to a document under a specific user (tenant isolation).
         """
-        col = self.collection
-        where = {
-            "$and": [
-                {"user_id": {"$eq": user_id}},
-                {"document_id": {"$eq": document_id}},
-            ]
-        }
+        where = self._document_filter(document_id, user_id)
         try:
-            col.delete(where=where)
+            self._run(lambda col: col.delete(where=where))
             logger.info("Deleted chunks for document_id=%s, user_id=%s", document_id, user_id)
         except Exception as e:
             logger.error("Error deleting chunks for document_id=%s: %s", document_id, e)
@@ -106,41 +107,36 @@ class VectorStoreService:
         """
         Deletes all chunks belonging to a user (e.g. account wipe).
         """
-        col = self.collection
         where = {"user_id": {"$eq": user_id}}
         try:
-            col.delete(where=where)
+            self._run(lambda col: col.delete(where=where))
             logger.info("Deleted all chunks for user_id=%s", user_id)
         except Exception as e:
             logger.error("Error deleting chunks for user_id=%s: %s", user_id, e)
             raise
 
-    def count_chunks_for_document(self, document_id: str, user_id: str) -> Optional[int]:
-        """
-        Returns the number of chunks present in ChromaDB for a specific document and user.
-        Returns 0 if no chunks exist, or None if ChromaDB is unreachable (unknown state).
-        """
-        try:
-            col = self.collection
-            where = {
-                "$and": [
-                    {"user_id": {"$eq": user_id}},
-                    {"document_id": {"$eq": document_id}},
-                ]
-            }
-            res = col.get(where=where, include=[])
-            if res and "ids" in res:
-                return len(res["ids"])
-            return 0
-        except Exception as e:
-            logger.warning("Failed to count chunks in ChromaDB for document_id=%s, user_id=%s: %s", document_id, user_id, e)
-            return None
+    def get_chunk_ids(self, document_id: str, user_id: str) -> Set[str]:
+        """IDs of all stored chunks of a document. Raises if ChromaDB is unreachable."""
+        where = self._document_filter(document_id, user_id)
+        return set(self._run(lambda col: col.get(where=where, include=[]))["ids"])
 
-    def has_chunks_for_document(self, document_id: str, user_id: str) -> bool:
+    def delete_chunk_ids(self, ids: Iterable[str], batch_size: int = 250) -> None:
+        pending = list(ids)
+        for i in range(0, len(pending), batch_size):
+            batch = pending[i : i + batch_size]
+            self._run(lambda col: col.delete(ids=batch))
+
+    def has_chunks_for_document(self, document_id: str, user_id: str) -> Optional[bool]:
         """
-        Checks whether at least one chunk exists in ChromaDB for the given document and user.
+        Whether the document has at least one stored chunk, or None if ChromaDB is
+        unreachable. Fetches a single id, so it stays cheap for large books.
         """
-        return (self.count_chunks_for_document(document_id, user_id) or 0) > 0
+        where = self._document_filter(document_id, user_id)
+        try:
+            return bool(self._run(lambda col: col.get(where=where, include=[], limit=1))["ids"])
+        except Exception as e:
+            logger.warning("Could not check ChromaDB for document_id=%s: %s", document_id, e)
+            return None
 
     def search(
         self,
@@ -152,7 +148,6 @@ class VectorStoreService:
         Executes a similarity search against the document_chunks collection
         filtered by the provided where clause.
         """
-        col = self.collection
         query_params: Dict[str, Any] = {
             "query_embeddings": [query_embedding],
             "n_results": n_results,
@@ -161,7 +156,7 @@ class VectorStoreService:
         if where:
             query_params["where"] = where
 
-        res = col.query(**query_params)
+        res = self._run(lambda col: col.query(**query_params))
 
         results: List[SearchResult] = []
         ids_list = res.get("ids", [[]])[0]

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import traceback
 from typing import Any, Dict, Optional, Union
@@ -6,6 +7,7 @@ from pydantic import BaseModel
 from app.configs.kafka.config import get_kafka_producer
 from app.pipeline.constants import TOPIC_PDF_DLQ
 from app.pipeline.schemas import PdfDlqEvent
+from app.pipeline.state import fail_run
 
 logger = logging.getLogger(__name__)
 
@@ -39,15 +41,29 @@ async def publish_to_dlq(
     original_event: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
-    Constructs and dispatches a Dead-Letter Queue event to TOPIC_PDF_DLQ.
+    Records a stage failure: marks the run FAILED in the database directly, so the UI
+    learns about it even when Kafka is the thing that broke, then publishes a DLQ event.
     """
+    details = traceback.format_exc()
+    run_id = (original_event or {}).get("run_id") or ""
+    try:
+        await asyncio.to_thread(fail_run, document_id, run_id, f"[{stage}] {error}")
+    except Exception as db_err:
+        logger.error("Could not mark document %s as FAILED: %s", document_id, db_err)
+
+    # Credentials and bulk payloads do not belong in the DLQ
+    summary = {
+        k: v for k, v in (original_event or {}).items()
+        if k not in ("access_token", "chunks", "embedded_chunks")
+    }
     dlq_event = PdfDlqEvent(
         stage=stage,
         document_id=document_id,
         user_id=user_id,
         error_message=str(error),
-        traceback=traceback.format_exc(),
-        original_event=original_event,
+        traceback=details,
+        original_event=summary,
+        run_id=run_id,
     )
     try:
         await publish_event(TOPIC_PDF_DLQ, dlq_event, key=document_id)

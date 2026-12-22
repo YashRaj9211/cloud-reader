@@ -79,58 +79,34 @@ flowchart TD
     end
 ```
 
-### 2.1 Dynamic AI Copilot Button State Machine & Indexing Lifecycle
+### 2.1 Index Status & Lifecycle
+
+`GET /api/books` returns books, reading progress, folders and one index status per book, so the
+dashboard is complete after a single request. `services/index_status_service.py` derives the status;
+reading it never changes it.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> BulkPrefetch: Dashboard Landing / App Load
-    BulkPrefetch --> SyncLocalStatuses: GET /api/books/index-statuses (Map all books)
-    SyncLocalStatuses --> CheckStatus: Select Document
-    CheckStatus --> Unindexed: Status is null / NOT_INDEXED / UPLOADED
-    CheckStatus --> Processing: status == PROCESSING (Auto-resume polling)
-    CheckStatus --> Indexed: status == INDEXED (ChromaDB vectors verified)
-    CheckStatus --> Failed: status == FAILED
-
-    state Unindexed {
-        [*] --> RenderIndexButton: Label = "Index for AI"
-        RenderIndexButton --> TriggerIndexing: User clicks "Index for AI"
-        TriggerIndexing --> SetOptimisticProcessing: Optimistic status = PROCESSING
-    }
-
-    SetOptimisticProcessing --> Processing: POST /api/books/{id}/index dispatched
-
-    state Processing {
-        [*] --> PollStatus: Poll GET /api/books/{id}/index-status (every 2.5s)
-        PollStatus --> Stage1: total_pages == 0 && total_chunks == 0 ("Fetching PDF 10%")
-        PollStatus --> Stage2: total_pages > 0 && total_chunks == 0 ("Parsing {pages}p 25%")
-        PollStatus --> Stage3: total_chunks > 0 && processed_chunks == 0 ("Embedding {chunks}c 45%")
-        PollStatus --> Stage5: processed_chunks > 0 ("Indexing {processed}/{total} {percent}%")
-    }
-
-    Processing --> Indexed: status == INDEXED (stop polling)
-    Processing --> Failed: status == FAILED / DLQ error (stop polling)
-
-    state Failed {
-        [*] --> RenderRetryButton: Label = "Index Failed • Retry"
-        RenderRetryButton --> SetOptimisticProcessing: User clicks "Retry"
-    }
-
-    state Indexed {
-        [*] --> RenderAICopilotButton: Label = "AI Copilot" (Emerald ready dot)
-        RenderAICopilotButton --> OpenChatDrawer: User clicks "AI Copilot" -> toggleChat()
-    }
+    [*] --> UPLOADED: never indexed
+    UPLOADED --> PROCESSING: POST /api/books/{id}/index
+    PROCESSING --> INDEXED: all chunks verified in ChromaDB
+    PROCESSING --> FAILED: stage error, or no progress for 30 min
+    INDEXED --> NEEDS_REINDEX: vectors missing, or file changed in Drive
+    NEEDS_REINDEX --> PROCESSING: Restore index
+    FAILED --> PROCESSING: Retry
+    INDEXED --> UPLOADED: DELETE /api/books/{id}/index
 ```
 
-#### Library Sidebar Context Menu Flow:
-- In `DocumentSidebar`, each item displays a three-dot menu button (`MoreVertical`) instead of inline badges:
-  - Clicking opens a dropdown menu with mutually exclusive indexing options:
-    - **Remove from Index** (shown only for indexed documents): invokes `DELETE /api/books/{book_id}/index` via `unindexBook(book.id)`:
-      - Purges chunk vectors from ChromaDB `document_chunks` collection.
-      - Cleans up disk storage markdown/text artifacts.
-      - Removes `DocumentProcessing` rows from PostgreSQL and sets `Document.status = UPLOADED`.
-      - Resets client-side state to `NOT_INDEXED`, immediately reverting the top bar button back to `Index for AI`.
-    - **Index for AI** (shown for unindexed documents): dispatches `startIndexing(book.id)` to trigger the Kafka pipeline.
-    - **Delete**: deletes the file from Google Drive and updates sync storage.
+- **No needless re-indexing**: `already_indexed` / `already_processing` are answered without work.
+  An unreachable ChromaDB never invalidates an index.
+- **Cheap rebuilds**: PDF, Markdown and embeddings are cached on disk per document. Removing a book
+  from the index keeps them; deleting the book removes them.
+- **Run ids**: every event carries the id of its run (`pipeline/state.py`); events of superseded,
+  cancelled or failed runs are dropped. Chunk ids are `{document_id}:{index}`, so redelivery overwrites.
+- **Commit after processing**: workers (`pipeline/workers/base.py`) commit a message once handled and
+  reconnect to Kafka with backoff.
+- The UI maps a status to label and percentage in one place, `frontend/src/lib/indexing.ts`, and polls
+  `GET /api/books/{id}/index-status` only while a book is `PROCESSING`.
 
 ---
 
@@ -151,17 +127,17 @@ sequenceDiagram
     User->>TextLayer: Select text (mouse drag, or mobile touch long-press & handle adjust)
     TextLayer-->>User: Browser selection box (strictly transparent spans & ::selection, zero duplicate text overlay)
     User->>TextLayer: Release touch/mouse (touchend / mouseup / debounced selectionchange)
-    TextLayer->>Reader: updateSelectionBar() → compute collision-safe bounds
+    TextLayer->>Reader: updateSelectionBar() → readSelection(): lines per page, in percent (text nodes only)
     Reader-->>User: Show floating action bar (Highlight / Copy / Note) with coarse touch targets
 
     alt User clicks Highlight
         User->>Reader: handleSelectionHighlight()
-        Reader->>Store: onAddHighlight({ page, x%, y%, width%, height%, text })
+        Reader->>Store: onAddHighlight({ page, x%, y%, width%, height%, rects, text }) for each selected page
         Store->>Backend: POST /api/sync (debounced)
         Backend->>Drive: Persist annotation JSON
     else User clicks Copy
         User->>Reader: handleSelectionCopy()
-        Reader->>Reader: navigator.clipboard.writeText(text)
+        Reader->>Reader: copyText(text) (falls back to execCommand without a clipboard API, e.g. on http)
     else User clicks Note
         User->>Reader: handleSelectionNote()
         Reader-->>User: Open sticky note popup pre-filled with selected text
@@ -182,23 +158,47 @@ sequenceDiagram
     User->>Overlay: Switch toolMode to ink/shape/eraser
     Overlay->>Overlay: pointer-events: auto (overlay captures all input)
     User->>Overlay: Draw / erase / place shape
-    Overlay->>Store: onAddInkStroke / onAddShape / etc.
+    Note over Overlay: Eraser: erase() (lib/eraser.ts) updates a local preview on every move;<br/>on release the changed strokes, shapes and highlights are deleted and their remains added
+    Overlay->>Store: onAddInkStroke / onDeleteInkStroke / onDeleteHighlight / onAddShape / etc.
     Store->>Backend: POST /api/sync (Debounced delta or snapshot)
     Backend->>Drive: Persist annotation JSON to Drive / App Data
     Backend-->>Store: 200 OK (Sync confirmed + version timestamp)
 ```
 
-### 3.1 Floating Toolbar & Header Navigation Interactions
+### 3.0 Library Home
 
-- **Main Top Navigation Bar**:
-  - Borderless, glassmorphic floating header (`backdrop-blur-xl`) that minimizes text in favor of sleek, intuitive icon buttons.
-  - Hosts the Library drawer toggle, document title and current page pill, a subtle sync status dot, semantic search trigger with `⌘K`, compact view mode icon switcher (`PDF` / `Markdown` / `Split`), notes drawer toggle icon, and glowing **AI Copilot** action pill.
-- **Floating Document Toolbar**:
-  - Floats cleanly above the PDF canvas as an uncluttered pill dock (`rounded-full`, `shadow-[0_4px_24px_-2px_rgba(0,0,0,0.08)]`, `backdrop-blur-xl`) with wrapper border and heavy backgrounds removed.
-  - Groups secondary tools into clean drop-down menus:
-    - **Shapes & Tools Dropdown**: Consolidates Rectangle, Circle, Line, Arrow, Text Box, and Eraser into a single popover.
-    - **Palette Swatch Dropdown**: Interactive popover for annotation colors.
-  - Keeps essential primary reading controls directly accessible: Page jump `<` / `Page / Total` / `>`, Navigate, Highlight, Note, Pen, Zoom controls, and Thumbnail view toggle.
+- After sign-in, `loadLibrary()` no longer opens the last-read book. While `activePdf` is null, `MainDashboard` renders `components/library/LibraryHome.tsx` full screen in place of the reader chrome.
+- `LibraryHome` shows each Drive folder (`folders`, with books matched by `book.directoryId`) as a coloured folder card with up to three document sheets peeking out, plus a grey "Not in a folder" card for the rest. Opening a card shows `FolderView` (`components/library/FolderView.tsx`): a panel washed in the folder's colour with the folder name as a large headline, a reading summary (in progress / finished, last read), a horizontal shelf of typographic covers sorted by last read, filter tabs with counts (All, Reading, Not started, Finished) and a list of the documents with reading progress. Opening a document calls `selectBook()`.
+- Document and folder management lives in `FolderView`, now that the reader has no document sidebar. Each document row has a menu with Index for AI / Remove from AI index (`startIndexing` / `unindexBook`), Move to folder (`moveBookToFolder`), Take out of folder (`removeBookFromFolder`) and Delete (`deleteBook`). The folder's own menu has Rename (`renameFolder`) and Delete folder (`deleteFolder`).
+- The heading row has a round **+** menu (upload a PDF via `uploadBook()`, new folder via `createFolder()`) and a "Keep reading" pill for the most recently read book. A floating pill nav at the bottom holds Calendar (`ReadingCalendar`: a month grid placing each book on the day it was last read), Library, Search (`CommandPalette`), Upload, AI chat (`toggleChat`) and an account menu (dark mode, sign out).
+- The reader's back button calls `closeBook()`. It saves the current page to `localStorage`, flushes pending Drive saves, and clears `activeBookId` / `activePdf`, which returns the app to the home.
+- Decorative transparent images are loaded from `frontend/public/library/` through `AssetSlot`. A missing file shows a dashed placeholder in development and renders nothing in production. The files the app has a place for, with a prompt for each, are in `docs/IMAGE_PROMPTS.md`.
+- **First visit**: `LibraryHome` shows `library/Onboarding.tsx` when the library has loaded without an error, holds no books and no folders, and `localStorage.cloudreader_onboarded` is not set. Steps: choose folders (`createFolder` for each) → try the highlighter on a sample page (local only) → add a PDF (`uploadBook`, which opens it). Skipping or choosing a file sets the flag; **Show the intro** in the account menu opens it again.
+- **Upload**: from the add menu, the nav, the empty library, the intro, or by dropping a file anywhere on the library. `uploadBook` rejects files that are not PDFs and sets `uploadingName`, which drives the progress message.
+
+- The reader shares the library theme: ink accent (`--color-brand`), warm paper surfaces and Geist. Account actions (sign-out) live in the library home's account menu.
+
+### 3.1 Reader Bar & Tool Pill
+
+The reader has no document list: switching documents goes back through the folders. It keeps two pieces of chrome.
+
+- **Reader bar** (`components/reader/ReaderBar.tsx`, one row at the top):
+  - A round back button with the folder name above the document title (`closeBook()` returns to that folder, through `libraryFolderId`).
+  - Search (`CommandPalette`, `Ctrl/⌘+K`), a **More** menu and a black **Ask** pill that opens the AI chat (`toggleChat`).
+  - **More** holds what is used less often: Show Pages / Text / Both (`setViewMode` with `pdf` / `markdown` / `split`), Notes and highlights (`AnnotationPanel`), the AI index action (`describeIndexing`: Index for AI, Restore index, Retry, or the progress while indexing), dark mode, and the Drive save state. An orange dot on **More** marks a document whose index is missing, outdated or failed. While indexing, the bar also shows the percentage.
+- **Tool pill** (`PDFReader.tsx`, floating at the bottom of the page area, like the library nav):
+  - Page back / page number input / page forward, then Select, Highlight, Note, Pen, a Shapes button (Rectangle, Circle, Line, Arrow, Text box) and Eraser, whose menu offers the stroke and the partial eraser. On phones under 390 px the page arrows are hidden while an annotation tool is in use. The colour swatch appears only while a drawing tool is in use; it edits the highlight colour (`hlColor`) under Highlight and the pen/shape/text colour (`annotColor`) otherwise.
+  - **More** in the pill: zoom (−, 100% reset, +), Find in document, Pages and contents (`ThumbnailSidebar`, now closed by default), Continuous scroll, Full screen and Reading buddy: a picker with a preview of each pet (frog, cat, rat, goat) and Off, stored in `localStorage['cloudreader_pet']`; the frog is the default.
+  - **Reading buddy** (`components/reader/PixelPet.tsx`): a 14×11 pixel pet drawn as SVG rects (`PETS` holds each animal as rows of colour keys plus row patches for blink, sleep, happy, two walk steps and a jump) that sits on the pill's top edge.
+    - It walks to the button of the tool in use (positions measured in layout units with `offsetLeft`, so browser zoom does not throw it off). Under Highlight it holds a pixel highlighter, under Pen a pencil.
+    - Reactions by kind of new mark: a highlight draws a yellow swipe under its feet; a pen stroke makes the pencil scribble with dots appearing; a note, shape or text box gives a pixel heart. A page turn makes it hop; the last page bursts into sparks.
+    - Hovering it makes it smile and wiggle; clicking it pets it (heart and hop).
+    - Idle: after 20 s without a page turn, tool change, mark, hover or click it strolls to random spots along the pill; after 60 s it falls asleep where it stands. Any of those wakes it and sends it back to the tool.
+    - With reduced motion it does not walk, wander or hop; it only changes expression.
+  - The pill's menus open upwards as `fixed` popovers placed with `getBoundingClientRect()`. They sit outside the pill's centred wrapper, because its `transform` would otherwise become their containing block. They close on outside click, resize and pill scroll.
+  - The page area has extra bottom padding so the last lines are not hidden behind the pill.
+  - The page scroll container is `isolate`, so each page's drawing surface (`z-30`, crosshair cursor) stays below the pill (`z-40`). Without that, in any drawing tool the surface covered the pill and a tool could only be changed after going back to Select.
+- **Find Bar** (`Ctrl/⌘+F`): `PDFReader` runs `searchDocument` 250 ms after typing stops, passes `searchHits` and `activeHit` to every page, and turns to the page of the active match; the page measures its matches with `matchRects` on its text layer and scrolls the active one into view.
 
 ---
 
@@ -353,6 +353,13 @@ sequenceDiagram
 
 ## 5. PDF Page Rendering and Virtualization Lifecycle
 
+> **Loading**: pdf.js reads `GET /api/books/{id}/content?v={contentHash}` in byte ranges from the
+> backend's disk cache. **Single page**: the previous and next page are rendered in advance.
+> **Continuous**: pages within 1500px of the scroll container are rendered, others are released.
+> At most two pages render at a time, the one nearest the middle of the view first.
+> **Zoom** scales the existing canvas and text layer at once; the sharp render follows 180 ms later.
+> Where the details below differ, this summary applies.
+
 Describes the rendering pipeline from PDF load to page display, including the virtualization and memory eviction strategies.
 
 ### Page Layer Stack (z-index order, bottom to top)
@@ -374,6 +381,13 @@ Describes the rendering pipeline from PDF load to page display, including the vi
 - The `activeRenderTasks` and `activeTextTasks` module-level maps ensure at most **one active task per page** for each layer type.
 - Spacer `div`s use real heights from `pageSizeCache` (populated via `onPageSizeChange` callback) or fall back to A4 estimates, preventing scroll position drift.
 - Thumbnail rendering is deferred via `requestIdleCallback` so it never competes with main page rendering.
+- pdf.js loads only the byte ranges it needs (`disableAutoFetch`, `disableStream`); `PDFReader` itself is a lazy chunk, so pdf.js is not part of the startup bundle.
+- Page changes update the store and `localStorage` immediately; the `PATCH /api/books/{id}/progress` for a page change waits for 4 s of no further changes (600 ms for annotations), and pending saves are flushed on `visibilitychange` → hidden and `pagehide`.
+- Find-bar matches are drawn in a layer under the text layer (`z-index: 4`) and measured in percentages, so zoom does not move them; pages without a search receive one shared empty `searchHits` array so they keep their `React.memo` equality.
+- Selections and highlights are measured on text nodes and kept in percent of the page. Never store viewport coordinates or use `getClientRects()` of a whole selection: scrolling makes the first stale, and the second includes the `<br>`s at the top of the page.
+- Every zoom gesture goes through `zoomTo(zoom, focus)` in `PDFReader`: at most one step per frame, with page size and scroll position changed in that same frame (`flushSync`) so that `focus` stays put. The browser's own zoom is kept out by a non-passive `wheel` listener and by `touch-action: pan-x pan-y` on `.pdf-reader-root`.
+- Pages are centred with `mx-auto`, not `items-center`, so that a zoomed page can be scrolled to its left edge.
+- Internal links (`.pdf-link`, `z-index: 6`) are rendered only in Navigate mode, so drawing tools still reach the page.
 - DPR is dynamically managed by `computeAdaptiveDPR`: mobile devices with high-DPI screens render at full native DPR (up to 3.0–3.5) when scaled down for crisp text legibility, tapering gracefully as zoom increases to stay strictly within the 4096px dimension and 12MP hardware memory cap.
 - Resolution changes (`matchMedia` dppx listener) and container width updates trigger crisp re-renders automatically without lag or layout thrashing.
 - In **annotation** modes (ink, shape, highlight, eraser, note, textbox), the overlay has `pointer-events: auto` and `user-select: none` to capture all drawing interactions.
@@ -595,6 +609,49 @@ sequenceDiagram
     end
 ```
 
+---
 
+## 10. Working without the backend
 
+The store's `connection` says where data comes from: `server` (backend), `drive` (the browser calls Google Drive) or `local` (this device only). The functions in `lib/api.ts` pick the route; components only read `connection`.
 
+```mermaid
+stateDiagram-v2
+    [*] --> server: /api/auth/me answers
+    [*] --> local: backend does not answer (stored library shown, or sign-in)
+    server --> local: request without an answer, /api/health fails twice
+    local --> drive: valid Google access, Drive reachable
+    local --> drive: user presses Connect Google Drive (GIS window)
+    drive --> local: access expired (about 1 h) or no internet
+    drive --> server: /api/health and session are fine
+    local --> server: /api/health and session are fine
+```
+
+Checks run every 30 s while not on `server` or while changes are unsaved, and on `online` and when the app becomes visible.
+
+```mermaid
+sequenceDiagram
+    participant UI as Reader
+    participant Store as Store
+    participant Device as IndexedDB (localStore)
+    participant Target as Backend or Google Drive
+
+    UI->>Store: updateBookStats(change)
+    Note over Store: pending: base = last version in step with Drive, mine = now
+    Store->>Device: savePending() (first, always)
+    alt connection is local
+        Store-->>UI: unsavedIds → "kept on this device"
+    else server
+        Store->>Target: PATCH /api/books/id/progress
+    else drive
+        Store->>Target: read sync file → mergeProgress(base, mine, stored) → write
+    end
+    Target-->>Store: saved
+    Store->>Device: deletePending()
+```
+
+- `loadLibrary` lays pending changes over what it fetched (same merge) and then sends them.
+- A pending change carries its owner's email and is never written into another account. Signing out clears the device and asks first if something is unsaved.
+- Writes to the sync file change one document's entry and keep everything else, including entries this version cannot read. Keep `lib/drive.ts` and `google_drive_service.py` / `library_service.py` in step.
+- An open PDF that still loads ranges from the backend is reopened from Drive or the device (`reopenBook`).
+- Documents deleted in `drive` mode keep their old index entries in the backend's database.

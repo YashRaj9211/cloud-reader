@@ -1,4 +1,5 @@
 import logging
+from functools import lru_cache
 from typing import List
 from app.config import (
     EMBEDDING_MODEL,
@@ -7,6 +8,7 @@ from app.config import (
     NVIDIA_API_KEY,
 )
 from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings
+from tenacity import Retrying, stop_after_attempt, wait_exponential
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +43,19 @@ class EmbeddingService:
         if not texts:
             return []
         try:
-            return self.embeddings.embed_documents(texts)
+            # Rate limits and timeouts are routine over the hundreds of calls a large book needs
+            for attempt in Retrying(
+                stop=stop_after_attempt(5), wait=wait_exponential(min=2, max=30), reraise=True
+            ):
+                with attempt:
+                    return self.embeddings.embed_documents(texts)
         except Exception as e:
             logger.error("Failed to generate document embeddings: %s", e)
             raise
+
+    @lru_cache(maxsize=256)
+    def _embed_query_cached(self, text: str) -> tuple:
+        return tuple(self.embeddings.embed_query(text))
 
     def embed_query(self, text: str) -> List[float]:
         """
@@ -53,7 +64,7 @@ class EmbeddingService:
         if not text:
             raise ValueError("Query text cannot be empty.")
         try:
-            return self.embeddings.embed_query(text)
+            return list(self._embed_query_cached(text))
         except Exception as e:
             logger.error("Failed to generate query embedding: %s", e)
             raise

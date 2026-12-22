@@ -30,14 +30,15 @@ def get_chroma_client():
     return _chroma_client
 
 
-def get_document_chunks_collection():
+def get_document_chunks_collection(refresh: bool = False):
     """
     Returns the single logical Chroma collection for document chunks.
     All document chunks across all users and documents live in this collection
     and are filtered using metadata attributes (user_id, document_id, etc.).
+    refresh=True replaces the cached handle, e.g. after ChromaDB was recreated.
     """
     global _document_chunks_collection
-    if _document_chunks_collection is None:
+    if _document_chunks_collection is None or refresh:
         client = get_chroma_client()
         _document_chunks_collection = client.get_or_create_collection(
             name=DOCUMENT_CHUNKS_COLLECTION,

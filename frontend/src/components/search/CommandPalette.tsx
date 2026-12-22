@@ -1,17 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import {
-  Search,
-  FileText,
-  Bookmark,
-  Sparkles,
-  Command,
-  ArrowRight,
-  X,
-} from 'lucide-react';
+import { motion } from 'motion/react';
+import { Search, X } from 'lucide-react';
 import { useAppStore, resolveLibraryBookId } from '../../store';
-import { Badge } from '../ui/Badge';
-import { Spinner } from '../ui/Spinner';
+import { useShallow } from 'zustand/react/shallow';
+import type { Book } from '../../types';
+import AssetSlot from '../library/AssetSlot';
+import { Sheet, title } from '../library/shared';
+import { AI_OFF } from '../ConnectionNotice';
 
 export const CommandPalette: React.FC = () => {
   const {
@@ -25,10 +20,16 @@ export const CommandPalette: React.FC = () => {
     isSearching,
     clearSearchResults,
     indexingStatus,
-  } = useAppStore();
+    syncData,
+  } = useAppStore(
+    useShallow((s) => ({ commandPaletteOpen: s.commandPaletteOpen, setCommandPaletteOpen: s.setCommandPaletteOpen, books: s.books, selectBook: s.selectBook, changePage: s.changePage, performSemanticSearch: s.performSemanticSearch, searchResults: s.searchResults, isSearching: s.isSearching, clearSearchResults: s.clearSearchResults, indexingStatus: s.indexingStatus, syncData: s.syncData })),
+  );
 
   const [query, setQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'filename' | 'semantic'>('semantic');
+  const [chosenTab, setActiveTab] = useState<'filename' | 'semantic' | null>(null);
+  const isAiOff = useAppStore((s) => s.connection !== 'server');
+  // Without the backend only titles can be searched
+  const activeTab = chosenTab ?? (isAiOff ? 'filename' : 'semantic');
 
   // Keybinding listener for Cmd+K / Ctrl+K
   useEffect(() => {
@@ -64,180 +65,165 @@ export const CommandPalette: React.FC = () => {
 
   if (!commandPaletteOpen) return null;
 
-  // Filtered books for filename search
-  const filteredBooks = books.filter((b) =>
-    b.name.toLowerCase().includes(query.toLowerCase())
-  );
+  const close = () => setCommandPaletteOpen(false);
+  const text = query.trim();
+  const lastRead = (b: Book) => new Date(syncData.books[b.id]?.lastReadTime || b.lastReadTime || 0).getTime() || 0;
+  // Before anything is typed, both tabs offer what was read last
+  const listed = text
+    ? books.filter((b) => b.name.toLowerCase().includes(text.toLowerCase()))
+    : [...books].sort((a, b) => lastRead(b) - lastRead(a)).slice(0, 6);
+
+  const bookRow = (book: Book) => {
+    const page = syncData.books[book.id]?.currentPage || book.currentPage || 1;
+    const pages = syncData.books[book.id]?.totalPages || book.totalPages || 1;
+    return (
+      <button
+        key={book.id}
+        onClick={() => {
+          selectBook(book.id);
+          close();
+        }}
+        className={rowClass}
+      >
+        <span className="w-9 h-12 shrink-0">
+          <Sheet book={book} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[15px] font-medium text-[var(--text)]">{title(book)}</span>
+          <span className="block text-[13px] tabular-nums text-[var(--text-muted)]">
+            {pages > 1 ? `Page ${page} of ${pages}` : 'Not opened yet'}
+          </span>
+        </span>
+      </button>
+    );
+  };
 
   return (
-    <AnimatePresence>
-      <div
-        className="fixed inset-0 z-50 flex items-start justify-center pt-20 sm:pt-28 px-4 bg-stone-900/60 backdrop-blur-sm"
-        onClick={(e) => {
-          if (e.target === e.currentTarget) setCommandPaletteOpen(false);
-        }}
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[calc(1rem+var(--safe-top))] sm:pt-[12vh] px-3 sm:px-4 bg-black/35 dark:bg-black/60"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) close();
+      }}
+    >
+      <motion.div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search your library"
+        initial={{ opacity: 0, scale: 0.97, y: -10 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+        className="w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[72vh] bg-[var(--surface)] rounded-[28px] shadow-[0_30px_80px_-30px_rgba(0,0,0,.6)] overflow-hidden flex flex-col"
       >
-        <motion.div
-          initial={{ opacity: 0, scale: 0.96, y: -10 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.96, y: -10 }}
-          transition={{ duration: 0.15 }}
-          className="w-full max-w-2xl bg-white dark:bg-stone-900 rounded-2xl shadow-2xl border border-stone-200 dark:border-stone-800 overflow-hidden flex flex-col max-h-[70vh]"
-        >
-          {/* Top Search Input */}
-          <div className="p-3.5 border-b border-stone-200 dark:border-stone-800 flex items-center gap-3">
-            <Search className="w-5 h-5 text-stone-400 shrink-0" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search across all documents, pages, or vector embeddings..."
-              className="w-full bg-transparent text-base text-stone-900 dark:text-stone-100 placeholder-stone-400 focus:outline-none"
-              autoFocus
-            />
-            {query && (
-              <button
-                onClick={() => setQuery('')}
-                className="text-stone-400 hover:text-stone-600 dark:hover:text-stone-200"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-            <div className="flex items-center gap-1 shrink-0 text-[11px] font-mono text-stone-400 bg-stone-100 dark:bg-stone-800 px-2 py-1 rounded">
-              <Command className="w-3 h-3" />
-              <span>K</span>
-            </div>
-          </div>
+        <div className="flex items-center gap-3 pl-5 pr-3 h-[68px] shrink-0">
+          <Search size={21} strokeWidth={1.75} className="text-[var(--text-muted)] shrink-0" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="Search"
+            placeholder={activeTab === 'semantic' ? 'What are you looking for?' : 'Title of a document'}
+            className="flex-1 min-w-0 bg-transparent text-[18px] text-[var(--text)] placeholder:text-[var(--text-muted)] outline-none"
+            autoFocus
+          />
+          <button
+            onClick={() => (query ? setQuery('') : close())}
+            aria-label={query ? 'Clear' : 'Close search'}
+            className="w-10 h-10 shrink-0 rounded-full grid place-items-center text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-black/[.05] dark:hover:bg-white/10 cursor-pointer"
+          >
+            <X size={19} />
+          </button>
+        </div>
 
-          {/* Mode Switcher Tabs */}
-          <div className="flex border-b border-stone-200 dark:border-stone-800 px-3 bg-stone-50/50 dark:bg-stone-950/40 text-xs">
+        <div role="tablist" aria-label="Where to search" className="flex gap-1.5 px-4 pb-3 shrink-0">
+          {(
+            [
+              ['semantic', 'Inside documents'],
+              ['filename', 'Titles'],
+            ] as const
+          ).map(([id, label]) => (
             <button
-              onClick={() => setActiveTab('semantic')}
-              className={`py-2 px-3 flex items-center gap-1.5 font-medium border-b-2 transition-colors ${
-                activeTab === 'semantic'
-                  ? 'border-[#fa5d19] text-[#fa5d19]'
-                  : 'border-transparent text-stone-500 hover:text-stone-800 dark:hover:text-stone-200'
+              key={id}
+              role="tab"
+              aria-selected={activeTab === id}
+              onClick={() => setActiveTab(id)}
+              className={`h-9 px-4 rounded-full text-[14px] cursor-pointer transition-colors ${
+                activeTab === id
+                  ? 'bg-[#16150f] dark:bg-white text-white dark:text-black font-medium'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-black/[.05] dark:hover:bg-white/10'
               }`}
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              Semantic Vector Search
+              {label}
             </button>
-            <button
-              onClick={() => setActiveTab('filename')}
-              className={`py-2 px-3 flex items-center gap-1.5 font-medium border-b-2 transition-colors ${
-                activeTab === 'filename'
-                  ? 'border-[#fa5d19] text-[#fa5d19]'
-                  : 'border-transparent text-stone-500 hover:text-stone-800 dark:hover:text-stone-200'
-              }`}
-            >
-              <FileText className="w-3.5 h-3.5" />
-              Document Titles ({books.length})
-            </button>
-          </div>
+          ))}
+        </div>
 
-          {/* Search Content List */}
-          <div className="flex-1 overflow-y-auto p-2">
-            {activeTab === 'semantic' && (
-              <div className="space-y-1.5">
-                {isSearching ? (
-                  <div className="py-12 flex flex-col items-center justify-center gap-3 text-stone-400">
-                    <Spinner size="md" />
-                    <p className="text-xs">Querying ChromaDB vector space...</p>
-                  </div>
-                ) : !query.trim() ? (
-                  <div className="py-10 text-center text-stone-400 text-xs">
-                    Type any phrase or concept to perform semantic matching across all your indexed PDFs.
-                  </div>
-                ) : searchResults.length === 0 ? (
-                  <div className="py-10 text-center text-stone-400 text-xs">
-                    No relevant passages found in indexed documents.
-                  </div>
-                ) : (
-                  searchResults.map((res) => {
-                    const libraryId = resolveLibraryBookId(res.metadata.document_id, {
-                      books,
-                      indexingStatus,
-                    });
-                    const docBook = books.find((b) => b.id === libraryId);
-                    const similarityScore = res.distance != null ? Math.round((1 - res.distance) * 100) : null;
-
-                    return (
-                      <div
-                        key={res.id}
-                        onClick={() => {
-                          setCommandPaletteOpen(false);
-                          selectBook(libraryId).then(() =>
-                            changePage(res.metadata.page_number)
-                          );
-                        }}
-                        className="p-3 rounded-xl border border-stone-200/70 dark:border-stone-800 hover:border-[#fa5d19] dark:hover:border-[#fa5d19] hover:bg-stone-50 dark:hover:bg-stone-800/50 cursor-pointer transition-all group"
-                      >
-                        <div className="flex items-center justify-between gap-2 mb-1.5">
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold text-xs text-stone-900 dark:text-stone-100 flex items-center gap-1 group-hover:text-[#fa5d19]">
-                              <FileText className="w-3.5 h-3.5 text-[#fa5d19]" />
-                              {docBook?.name || 'Document'}
-                            </span>
-                            <Badge variant="primary" size="sm">
-                              Page {res.metadata.page_number}
-                            </Badge>
-                          </div>
-                          {similarityScore != null && (
-                            <span className="text-[11px] font-mono text-stone-500 dark:text-stone-400">
-                              {similarityScore}% match
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-stone-600 dark:text-stone-300 font-mono line-clamp-2 leading-relaxed bg-stone-100/60 dark:bg-stone-950/40 p-2 rounded">
-                          "{res.document}"
-                        </p>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
-
-            {activeTab === 'filename' && (
-              <div className="space-y-1">
-                {filteredBooks.length === 0 ? (
-                  <div className="py-8 text-center text-stone-400 text-xs">
-                    No documents matched "{query}".
-                  </div>
-                ) : (
-                  filteredBooks.map((book) => (
-                    <button
-                      key={book.id}
-                      onClick={() => {
-                        selectBook(book.id);
-                        setCommandPaletteOpen(false);
-                      }}
-                      className="w-full flex items-center justify-between p-2.5 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-left transition-colors text-xs text-stone-800 dark:text-stone-200 group"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <FileText className="w-4 h-4 text-[#fa5d19] shrink-0" />
-                        <span className="truncate font-medium">{book.name}</span>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="text-stone-400 text-[11px]">
-                          p. {book.currentPage || 1} / {book.totalPages || '?'}
-                        </span>
-                        <ArrowRight className="w-3.5 h-3.5 text-stone-400 group-hover:text-[#fa5d19] group-hover:translate-x-0.5 transition-all" />
-                      </div>
-                    </button>
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Footer note */}
-          <div className="p-2.5 bg-stone-50 dark:bg-stone-950/70 border-t border-stone-200 dark:border-stone-800 text-[11px] text-stone-400 flex items-center justify-between">
-            <span>Press Esc to close</span>
-            <span>Click any citation to jump directly to that page</span>
-          </div>
-        </motion.div>
-      </div>
-    </AnimatePresence>
+        <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-2 pb-3 border-t border-[var(--line)] pt-2">
+          {!text ? (
+            books.length ? (
+              <>
+                <p className="px-3 pt-2 pb-1 text-[13px] text-[var(--text-muted)]">Read last</p>
+                {listed.map(bookRow)}
+              </>
+            ) : (
+              <p className={messageClass}>Your library is empty. Upload a PDF first.</p>
+            )
+          ) : activeTab === 'filename' ? (
+            listed.length ? (
+              listed.map(bookRow)
+            ) : (
+              <NothingFound hint={`No title contains “${text}”.`} />
+            )
+          ) : isAiOff ? (
+            <p className={messageClass}>{AI_OFF}</p>
+          ) : isSearching ? (
+            <p className={messageClass} role="status">Searching your documents…</p>
+          ) : searchResults.length === 0 ? (
+            <NothingFound hint="Try other words. Only documents marked AI ready can be searched inside; you can index the others from their menu." />
+          ) : (
+            searchResults.map((res) => {
+              const libraryId = resolveLibraryBookId(res.metadata.document_id, { books, indexingStatus });
+              const book = books.find((b) => b.id === libraryId);
+              return (
+                <button
+                  key={res.id}
+                  onClick={() => {
+                    close();
+                    selectBook(libraryId).then(() => changePage(res.metadata.page_number));
+                  }}
+                  className={`${rowClass} items-start`}
+                >
+                  {book && (
+                    <span className="w-9 h-12 shrink-0 mt-0.5">
+                      <Sheet book={book} />
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-baseline gap-2 text-[14px]">
+                      <span className="truncate font-medium text-[var(--text)]">{book ? title(book) : 'Document'}</span>
+                      <span className="shrink-0 tabular-nums text-[var(--text-muted)]">Page {res.metadata.page_number}</span>
+                    </span>
+                    <span className="mt-1 font-reading text-[15px] leading-relaxed text-[var(--text)]/80 line-clamp-3">
+                      {res.document}
+                    </span>
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </motion.div>
+    </div>
   );
 };
+
+const rowClass =
+  'w-full flex items-center gap-3.5 rounded-2xl px-3 py-2.5 text-left cursor-pointer outline-none hover:bg-black/[.04] focus-visible:bg-black/[.06] dark:hover:bg-white/[.06] dark:focus-visible:bg-white/10 transition-colors';
+const messageClass = 'px-3 py-10 text-center text-[15px] text-[var(--text-muted)]';
+
+const NothingFound: React.FC<{ hint: string }> = ({ hint }) => (
+  <div className="flex flex-col items-center text-center px-5 py-8">
+    <AssetSlot file="search-empty.webp" className="w-36 h-36 mb-3" />
+    <p className="text-[17px] font-medium text-[var(--text)]">Nothing found</p>
+    <p className="mt-1 max-w-sm text-[15px] leading-relaxed text-[var(--text-muted)]">{hint}</p>
+  </div>
+);

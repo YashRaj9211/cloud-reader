@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import {
   Highlight,
@@ -8,7 +8,10 @@ import {
   ShapeKind,
   TextBox,
 } from '../types';
-import { Trash2, X, MessageSquare } from 'lucide-react';
+import { Trash2, X, MessageSquare, Copy } from 'lucide-react';
+import { SearchHit, getPageText, matchRects } from '../lib/pdfSearch';
+import { PageSelection, copyText, guardSelection, mergeLineRects, readSelection, textInRects } from '../lib/textSelection';
+import { ERASER_RADIUS, Erasable, EraserMode, erase } from '../lib/eraser';
 
 export type ToolMode = 'view' | 'highlight' | 'note' | 'ink' | 'eraser' | 'shape' | 'textbox';
 
@@ -38,19 +41,68 @@ interface PDFPageItemProps extends AnnotationData, AnnotationHandlers {
   pdf: any;
   pageNum: number;
   zoom: number;
+  /** Follows zoom once it settles: zooming scales the old canvas until the sharp one is ready */
+  renderZoom: number;
   containerWidth: number;
+  /** Render although the page is not on screen (next/previous page in single-page mode) */
+  prerender?: boolean;
+  /** Page size at scale 1 as far as known; replaced by the exact size when the page loads */
+  initialBase: PageBase | null;
   darkMode: boolean;
   toolMode: ToolMode;
   activeShape: ShapeKind;
+  eraserMode: EraserMode;
+  /** Colour of pen strokes, shapes and text boxes */
   annotColor: string;
+  /** Colour of highlights, freehand and from a text selection */
+  hlColor: string;
   inkWidth: number;
   hlWidth: number;
   selectedShapeId: string | null;
   onSelectShapeId: (id: string | null) => void;
   onSelectNote: (note: StickyNote | null) => void;
-  scrollContainer?: HTMLElement | null;
-  /** Optional callback so parent can cache exact page dimensions for spacers */
-  onPageSizeChange?: (pageNum: number, size: { w: number; h: number }) => void;
+  /** Lets the parent size the spacer that replaces this page when it is unmounted */
+  onPageBase?: (pageNum: number, base: PageBase) => void;
+  /** Find-bar matches in the whole document; this page draws its own */
+  searchHits: SearchHit[];
+  /** The match the find bar is on, scrolled into view when it is on this page */
+  activeHit: SearchHit | null;
+  /** Follows a link inside the document */
+  onNavigateDest: (dest: unknown) => void;
+}
+
+/** Vertical space between pages; the spacer of an unmounted page uses the same. */
+export const PAGE_GAP_CLASS = 'mb-3';
+
+/** `#rrggbb` → `rgba(r,g,b,alpha)`; other colour strings are returned unchanged. */
+export function withAlpha(color: string, alpha: number): string {
+  const m = /^#([0-9a-f]{6})$/i.exec(color);
+  if (!m) return color;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
+}
+
+interface PageLink {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  url?: string;
+  dest?: unknown;
+}
+
+/** Unscaled page dimensions in PDF units */
+export interface PageBase {
+  w: number;
+  h: number;
+}
+
+/** On-screen size of a page: fitted to the container width, times the zoom. */
+export function getDisplaySize(base: PageBase, containerWidth: number, zoom: number) {
+  const width = containerWidth > 0 ? containerWidth : window.innerWidth;
+  const margin = window.innerWidth < 768 ? 16 : 48;
+  const scale = Math.max(0.1, (width - margin) / base.w) * zoom;
+  return { w: Math.floor(base.w * scale), h: Math.floor(base.h * scale), scale };
 }
 
 function pxToPercent(val: number, total: number) {
@@ -155,6 +207,48 @@ function cancelRenderTask(key: string) {
   }
 }
 
+// ── Render queue ────────────────────────────────────────────────────────────
+// A page renders in some ten milliseconds, but a dozen started together all finish
+// late. Few run at a time, and the one closest to the middle of the view goes first.
+const MAX_PARALLEL_RENDERS = 2;
+interface RenderJob {
+  el: HTMLElement;
+  run: () => Promise<void>;
+}
+const renderJobs = new Set<RenderJob>();
+let runningRenders = 0;
+
+function distanceFromView(el: HTMLElement): number {
+  const { top, bottom } = el.getBoundingClientRect();
+  const middle = window.innerHeight / 2;
+  return top > middle ? top - middle : bottom < middle ? middle - bottom : 0;
+}
+
+function startNextRender() {
+  while (runningRenders < MAX_PARALLEL_RENDERS && renderJobs.size > 0) {
+    let next: RenderJob | null = null;
+    let best = Infinity;
+    for (const job of renderJobs) {
+      const distance = distanceFromView(job.el);
+      if (!next || distance < best) [next, best] = [job, distance];
+    }
+    renderJobs.delete(next!);
+    runningRenders++;
+    next!.run().finally(() => {
+      runningRenders--;
+      startNextRender();
+    });
+  }
+}
+
+/** Queues a render; returns a function that withdraws it if it has not started. */
+function queueRender(job: RenderJob): () => void {
+  renderJobs.add(job);
+  // Pages that become visible together are compared before the first one starts
+  queueMicrotask(startNextRender);
+  return () => renderJobs.delete(job);
+}
+
 // ── Text layer task manager ──────────────────────────────────────────────────
 // Cancellable TextLayer instance per page, keyed the same way as canvas tasks.
 const activeTextTasks = new Map<string, { cancel: () => void }>();
@@ -173,11 +267,16 @@ function PDFPageItemInner({
   pdf,
   pageNum,
   zoom,
+  renderZoom,
   containerWidth,
+  prerender = false,
+  initialBase,
   darkMode,
   toolMode,
   activeShape,
+  eraserMode,
   annotColor,
+  hlColor,
   inkWidth,
   hlWidth,
   highlights,
@@ -198,8 +297,10 @@ function PDFPageItemInner({
   selectedShapeId,
   onSelectShapeId,
   onSelectNote,
-  scrollContainer,
-  onPageSizeChange,
+  onPageBase,
+  searchHits,
+  activeHit,
+  onNavigateDest,
 }: PDFPageItemProps) {
   const pageContainerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -209,14 +310,23 @@ function PDFPageItemInner({
   /** Div that PDF.js TextLayer populates with transparent, selectable spans */
   const textLayerRef = useRef<HTMLDivElement>(null);
 
-  // IntersectionObserver visibility — uses a tight margin for actual DOM render
-  const [isVisible, setIsVisible] = useState(false);
-  const [pageSize, setPageSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [isNear, setIsNear] = useState(false);
+  const isVisible = isNear || prerender;
 
-  // Track whether this page has EVER been rendered. Once true, never show the
-  // loading skeleton again — a stale canvas is far better than a blank block.
-  const hasEverRendered = useRef(false);
+  // Known synchronously, so pages keep their place while scrolling and zooming
+  const [base, setBase] = useState<PageBase | null>(initialBase);
+  const pageSize = useMemo(
+    () => (base ? getDisplaySize(base, containerWidth, zoom) : { w: 0, h: 0, scale: 1 }),
+    [base, containerWidth, zoom]
+  );
+
+  // Whether the canvas holds a picture. Stays true during a re-render: the old
+  // picture, scaled, is far better than a blank block.
   const [rendered, setRendered] = useState(false);
+  // Whether the text layer holds its spans, which search marks are measured on
+  const [textReady, setTextReady] = useState(false);
+  const [links, setLinks] = useState<PageLink[]>([]);
+  const [marks, setMarks] = useState<{ x: number; y: number; w: number; h: number; active: boolean }[]>([]);
 
   // Drawing state
   const [isDrawing, setIsDrawing] = useState(false);
@@ -228,10 +338,9 @@ function PDFPageItemInner({
   const inkPointsRef = useRef<{ x: number; y: number }[]>([]);
 
   // Eraser state
-  const [eraserActive, setEraserActive] = useState(false);
+  const [erasing, setErasing] = useState<Erasable | null>(null);
   const [eraserPos, setEraserPos] = useState<{ x: number; y: number } | null>(null);
-  const eraserRadius = 20;
-  const eraserPathRef = useRef<{ x: number; y: number }[]>([]);
+  const eraserRadius = ERASER_RADIUS[eraserMode];
 
   // Local popups
   const [notePopup, setNotePopup] = useState<{ x: number; y: number } | null>(null);
@@ -240,12 +349,11 @@ function PDFPageItemInner({
 
   // ── Text-selection action bar state ──────────────────────────────────────
   interface SelectionBar {
-    /** Percentages relative to the page container */
-    x: number;
-    y: number;
+    /** Lines selected on this page, in percent, so scrolling and zooming do not move them */
+    rects: PageSelection['rects'];
+    /** Every page the selection covers, this one included */
+    pages: PageSelection[];
     text: string;
-    /** Raw DOMRects for Highlight creation */
-    rects: DOMRect[];
   }
   const [selectionBar, setSelectionBar] = useState<SelectionBar | null>(null);
 
@@ -275,106 +383,111 @@ function PDFPageItemInner({
     };
   }, [deviceDPR]);
 
-  // ── 1. IntersectionObserver — tight margin for rendering, wide for keeping alive ──
+  // ── 1. Render pages near the viewport, release those far from it ──────────
   useEffect(() => {
     const el = pageContainerRef.current;
     if (!el) return;
-
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        const visible = entry.isIntersecting;
-        setIsVisible(visible);
-
-        // When page moves far out of view, evict canvas AND text layer memory
-        if (!visible && hasEverRendered.current) {
-          const canvas = canvasRef.current;
-          if (canvas) {
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.clearRect(0, 0, canvas.width, canvas.height);
-            }
-            // Release backing store memory by zeroing dimensions
-            canvas.width = 0;
-            canvas.height = 0;
-          }
-          // Cancel any in-flight render task
-          cancelRenderTask(renderTaskKey);
-          // Evict text layer DOM & cancel in-flight text task
-          cancelTextTask(renderTaskKey);
-          if (textLayerRef.current) {
-            textLayerRef.current.innerHTML = '';
-          }
-          // Hide selection bar if shown for this page
-          setSelectionBar(null);
-        }
-      },
-      {
-        // Preload pages 1000px above/below viewport; evict immediately after that window
-        rootMargin: '1000px 0px',
-      }
-    );
-
+    const observer = new IntersectionObserver((entries) => setIsNear(entries[entries.length - 1].isIntersecting), {
+      // Entries may be batched: only the last one is the current state.
+      // The margin only works with the scroll container as root. Without it, pages
+      // started rendering when already on screen and were dropped right after.
+      root: el.closest('[data-pdf-scroll]'),
+      rootMargin: '1500px 0px',
+    });
     observer.observe(el);
     return () => observer.disconnect();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ── 2. Compute aspect ratio / initial dimension placeholder ───────────────
   useEffect(() => {
-    if (!pdf) return;
+    if (isVisible) return;
+    const canvas = canvasRef.current;
+    if (canvas) {
+      // Release backing store memory by zeroing dimensions
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    if (textLayerRef.current) textLayerRef.current.innerHTML = '';
+    setRendered(false);
+    setTextReady(false);
+    setSelectionBar(null);
+  }, [isVisible]);
+
+  // ── Links inside the document (table-of-contents entries, references, URLs) ──
+  useEffect(() => {
+    if (!pdf || !isVisible) return;
     let isMounted = true;
-
-    pdf.getPage(pageNum).then((page: any) => {
+    pdf.getPage(pageNum).then(async (page: any) => {
+      const viewport = page.getViewport({ scale: 1.0 });
+      const annotations = await page.getAnnotations({ intent: 'display' });
       if (!isMounted) return;
-      const unscaled = page.getViewport({ scale: 1.0 });
-      const effectiveWidth = containerWidth > 0 ? containerWidth : (typeof window !== 'undefined' ? window.innerWidth : 800);
-      const marginOffset = typeof window !== 'undefined' && window.innerWidth < 768 ? 16 : 48;
-      const widthScale = Math.max(0.1, (effectiveWidth - marginOffset) / unscaled.width);
-      const scale = widthScale * zoom;
-      const vp = page.getViewport({ scale });
-      setPageSize({ w: Math.floor(vp.width), h: Math.floor(vp.height) });
-    }).catch(console.error);
-
+      const found: PageLink[] = [];
+      for (const a of annotations) {
+        if (a.subtype !== 'Link' || !a.rect || (!a.url && !a.dest)) continue;
+        const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(a.rect);
+        found.push({
+          x: (Math.min(x1, x2) / viewport.width) * 100,
+          y: (Math.min(y1, y2) / viewport.height) * 100,
+          w: (Math.abs(x2 - x1) / viewport.width) * 100,
+          h: (Math.abs(y2 - y1) / viewport.height) * 100,
+          url: a.url,
+          dest: a.dest,
+        });
+      }
+      setLinks(found);
+    }).catch(() => {
+      // A page without readable annotations simply has no links
+    });
     return () => {
       isMounted = false;
     };
-  }, [pdf, pageNum, zoom, containerWidth]);
+  }, [pdf, pageNum, isVisible]);
+
+  // ── 2. Exact page dimensions ──────────────────────────────────────────────
+  useEffect(() => {
+    if (!pdf) return;
+    let isMounted = true;
+    pdf.getPage(pageNum).then((page: any) => {
+      if (!isMounted) return;
+      const { width: w, height: h } = page.getViewport({ scale: 1.0 });
+      setBase((prev) => (prev && prev.w === w && prev.h === h ? prev : { w, h }));
+      onPageBase?.(pageNum, { w, h });
+    }).catch((err: any) => {
+      if (isMounted) console.error(`Page ${pageNum} could not be loaded:`, err);
+    });
+    return () => {
+      isMounted = false;
+    };
+  }, [pdf, pageNum, onPageBase]);
+
+  // The ink canvas maps pointer positions 1:1 to CSS pixels
+  useEffect(() => {
+    const ink = inkCanvasRef.current;
+    if (!ink || !pageSize.w) return;
+    ink.width = pageSize.w;
+    ink.height = pageSize.h;
+  }, [pageSize.w, pageSize.h]);
 
   // ── 3. Render canvas when visible ─────────────────────────────────────────
   useEffect(() => {
-    if (!pdf || !isVisible || !canvasRef.current) return;
+    const el = pageContainerRef.current;
+    if (!pdf || !isVisible || !el) return;
 
     let isCancelled = false;
 
     // Cancel any previous in-flight render for this page
     cancelRenderTask(renderTaskKey);
 
-    pdf.getPage(pageNum).then((page: any) => {
+    const render = (): Promise<void> => pdf.getPage(pageNum).then((page: any) => {
       if (isCancelled) return;
 
       const unscaled = page.getViewport({ scale: 1.0 });
-      const effectiveWidth = containerWidth > 0 ? containerWidth : (typeof window !== 'undefined' ? window.innerWidth : 800);
-      const marginOffset = typeof window !== 'undefined' && window.innerWidth < 768 ? 16 : 48;
-      const widthScale = Math.max(0.1, (effectiveWidth - marginOffset) / unscaled.width);
-      const displayScale = widthScale * zoom;
-
-      const cssVp = page.getViewport({ scale: displayScale });
-      const cssW = Math.floor(cssVp.width);
-      const cssH = Math.floor(cssVp.height);
+      const css = getDisplaySize({ w: unscaled.width, h: unscaled.height }, containerWidth, renderZoom);
 
       // Adaptive DPI based on device screen density, zoom level, and viewport dimensions
-      const dpr = computeAdaptiveDPR(displayScale, zoom, cssW, cssH);
-      const renderVp = page.getViewport({ scale: displayScale * dpr });
-
-      if (!canvasRef.current || isCancelled) return;
-
+      const dpr = computeAdaptiveDPR(css.scale, renderZoom, css.w, css.h);
+      const renderVp = page.getViewport({ scale: css.scale * dpr });
       const newW = Math.floor(renderVp.width);
       const newH = Math.floor(renderVp.height);
-
-      if (inkCanvasRef.current) {
-        if (inkCanvasRef.current.width !== cssW) inkCanvasRef.current.width = cssW;
-        if (inkCanvasRef.current.height !== cssH) inkCanvasRef.current.height = cssH;
-      }
 
       // Render into an offscreen canvas and blit when done. Resizing the visible
       // canvas up-front clears it, which made pages flash blank on every zoom /
@@ -383,7 +496,7 @@ function PDFPageItemInner({
       offscreen.width = newW;
       offscreen.height = newH;
       const ctx = offscreen.getContext('2d');
-      if (!ctx || isCancelled) return;
+      if (!ctx) return;
 
       // High quality smoothing for clear graphics and text
       ctx.imageSmoothingEnabled = true;
@@ -398,179 +511,185 @@ function PDFPageItemInner({
         },
       });
 
-      task.promise.then(() => {
-        if (!isCancelled) {
+      return task.promise.then(() => {
+        const canvas = canvasRef.current;
+        if (!isCancelled && canvas) {
           activeRenderTasks.delete(renderTaskKey);
-          const canvas = canvasRef.current;
-          if (canvas) {
-            if (canvas.width !== newW) canvas.width = newW;
-            if (canvas.height !== newH) canvas.height = newH;
-            const visibleCtx = canvas.getContext('2d');
-            visibleCtx?.clearRect(0, 0, newW, newH);
-            visibleCtx?.drawImage(offscreen, 0, 0);
-          }
-          offscreen.width = 0;
-          offscreen.height = 0;
-          hasEverRendered.current = true;
+          canvas.width = newW;
+          canvas.height = newH;
+          canvas.getContext('2d')?.drawImage(offscreen, 0, 0);
           setRendered(true);
-          const newSize = { w: cssW, h: cssH };
-          setPageSize(newSize);
-          onPageSizeChange?.(pageNum, newSize);
         }
-      }).catch((err: any) => {
-        activeRenderTasks.delete(renderTaskKey);
-        if (err && err.name !== 'RenderingCancelledException') {
-          console.error(`Page ${pageNum} render error:`, err);
-        }
+        offscreen.width = 0;
+        offscreen.height = 0;
       });
-    }).catch(console.error);
+    }).catch((err: any) => {
+      if (!isCancelled && err?.name !== 'RenderingCancelledException') {
+        console.error(`Page ${pageNum} render error:`, err);
+      }
+    });
 
+    const withdraw = queueRender({ el, run: render });
     return () => {
       isCancelled = true;
+      withdraw();
       cancelRenderTask(renderTaskKey);
-      // Do NOT reset rendered or zero canvas dimensions here.
-      // Keeping the stale canvas visible prevents blank blocks from appearing
-      // while the page is being re-rendered after scrolling back into view.
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pdf, pageNum, zoom, containerWidth, isVisible, deviceDPR]);
+  }, [pdf, pageNum, renderZoom, containerWidth, isVisible, deviceDPR, renderTaskKey]);
 
-  // ── 4. Render text layer when visible ─────────────────────────────────────
-  // Runs independently of the canvas render. A cancellable TextLayer instance
-  // streams text spans into textLayerRef and positions them with CSS variables
-  // that match the CSS viewport (cssVp), so text aligns with the rendered PDF.
+  // ── 4. Text layer ─────────────────────────────────────────────────────────
+  // Built once per page. Its CSS derives every size from these variables, so a zoom
+  // only updates them instead of creating thousands of spans again.
+  useLayoutEffect(() => {
+    const container = textLayerRef.current;
+    container?.style.setProperty('--scale-factor', String(pageSize.scale));
+    container?.style.setProperty('--total-scale-factor', String(pageSize.scale));
+  }, [pageSize.scale]);
+
+  const displayScaleRef = useRef(pageSize.scale);
+  displayScaleRef.current = pageSize.scale;
   useEffect(() => {
     const container = textLayerRef.current;
-    if (!pdf || !isVisible || !container) return;
+    // After the picture, so that text selection never delays what is on screen
+    if (!pdf || !isVisible || !rendered || !container) return;
 
     let isCancelled = false;
+    let unguard: (() => void) | null = null;
 
     // Cancel any in-flight text task for this page before starting a new one
     cancelTextTask(renderTaskKey);
 
     pdf.getPage(pageNum).then((page: any) => {
-      if (isCancelled || !textLayerRef.current) return;
-
-      const unscaled = page.getViewport({ scale: 1.0 });
-      const effectiveWidth = containerWidth > 0 ? containerWidth : (typeof window !== 'undefined' ? window.innerWidth : 800);
-      const marginOffset = typeof window !== 'undefined' && window.innerWidth < 768 ? 16 : 48;
-      const widthScale = Math.max(0.1, (effectiveWidth - marginOffset) / unscaled.width);
-      const displayScale = widthScale * zoom;
-      const cssVp = page.getViewport({ scale: displayScale });
-
-      // Clear previous text layer content
+      if (isCancelled) return;
       container.innerHTML = '';
-
-      // Provide --scale-factor so setLayerDimensions (called inside TextLayer
-      // constructor) can derive --total-scale-factor = scale-factor * user-unit
-      container.style.setProperty('--scale-factor', String(displayScale));
-      // total-scale-factor: PDF.js web/pdf_viewer.css defines this as
-      // calc(var(--scale-factor) * var(--user-unit)), but we're not using the
-      // full web viewer wrapper, so set it directly.
-      container.style.setProperty('--total-scale-factor', String(displayScale));
 
       const textLayer = new pdfjsLib.TextLayer({
         textContentSource: page.streamTextContent(),
         container,
-        viewport: cssVp,
+        viewport: page.getViewport({ scale: displayScaleRef.current }),
       });
 
       activeTextTasks.set(renderTaskKey, {
         cancel: () => { try { textLayer.cancel(); } catch { /* ignore */ } },
       });
 
-      textLayer.render().then(() => {
-        if (!isCancelled) {
-          activeTextTasks.delete(renderTaskKey);
-        }
-      }).catch((err: any) => {
+      return textLayer.render().then(() => {
+        if (isCancelled) return;
         activeTextTasks.delete(renderTaskKey);
-        if (err && err.name !== 'AbortException' && err.message !== 'TextLayer task cancelled.') {
-          console.error(`Page ${pageNum} text layer error:`, err);
-        }
+        unguard = guardSelection(container);
+        setTextReady(true);
       });
-    }).catch(console.error);
+    }).catch((err: any) => {
+      if (!isCancelled && err?.name !== 'AbortException') {
+        console.error(`Page ${pageNum} text layer error:`, err);
+      }
+    });
 
     return () => {
       isCancelled = true;
       cancelTextTask(renderTaskKey);
+      unguard?.();
+      setTextReady(false);
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pdf, pageNum, zoom, containerWidth, isVisible]);
+  }, [pdf, pageNum, isVisible, rendered, renderTaskKey]);
+
+  // ── 4b. Find-bar matches on this page ─────────────────────────────────────
+  // Measured once on the text layer, in percentages, so zooming does not move them.
+  const pageHits = useMemo(() => searchHits.filter((h) => h.page === pageNum), [searchHits, pageNum]);
+  const activeStart = activeHit && activeHit.page === pageNum ? activeHit.start : -1;
+  useEffect(() => {
+    const layer = textLayerRef.current;
+    if (!pdf || !textReady || !layer || pageHits.length === 0) {
+      setMarks((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    let isCancelled = false;
+    getPageText(pdf, pageNum).then((text) => {
+      if (isCancelled) return;
+      const next: typeof marks = [];
+      for (const hit of pageHits) {
+        for (const r of matchRects(layer, text, hit)) next.push({ ...r, active: hit.start === activeStart });
+      }
+      setMarks(next);
+    }).catch(() => {});
+    return () => {
+      isCancelled = true;
+    };
+  }, [pdf, pageNum, textReady, pageHits, activeStart]);
+
+  // Bring the active match into view once it has been drawn
+  const scrolledToHit = useRef<number>(-1);
+  useEffect(() => {
+    if (activeStart < 0) {
+      scrolledToHit.current = -1;
+      return;
+    }
+    if (scrolledToHit.current === activeStart) return;
+    const mark = pageContainerRef.current?.querySelector('[data-active-mark]');
+    if (mark) {
+      scrolledToHit.current = activeStart;
+      mark.scrollIntoView({ block: 'center', inline: 'nearest' });
+    }
+  }, [marks, activeStart]);
 
   // ── 5. Text-selection listener ────────────────────────────────────────────
-  // In view mode, listens for selection events on desktop & mobile and computes the
-  // selection bounds to position the floating action bar.
+  // In view mode, reads the selection once it is finished. A selection over several pages
+  // shows one bar, on the page where it ended.
+  const mouseHeldRef = useRef(false);
   const updateSelectionBar = useCallback(() => {
-    if (toolMode !== 'view') {
-      setSelectionBar(null);
-      return;
-    }
+    const layer = textLayerRef.current;
+    // Shown mid-drag, the bar would get in the way of the mouse
+    if (mouseHeldRef.current) return;
+    const found = toolMode === 'view' && layer ? readSelection(layer) : null;
+    const own = found?.owner === pageNum ? found.pages.find((p) => p.page === pageNum) : undefined;
+    setSelectionBar(found && own ? { rects: own.rects, pages: found.pages, text: found.text } : null);
+  }, [toolMode, pageNum]);
 
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !sel.toString().trim()) {
-      setSelectionBar(null);
-      return;
-    }
+  // Above the first selected line, else below the last one, else over the selection; always
+  // inside the part of the page that is on screen and clear of the tool pill.
+  const selectionBarRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const bar = selectionBarRef.current;
+    const paper = bar?.parentElement;
+    const scroller = bar?.closest<HTMLElement>('[data-pdf-scroll]');
+    if (!selectionBar || !bar || !paper || !scroller) return;
+    const first = selectionBar.rects[0];
+    const last = selectionBar.rects.reduce((a, b) => (b.y + b.height > a.y + a.height ? b : a));
+    const pillSpace = parseFloat(getComputedStyle(scroller).paddingBottom) || 0;
 
-    const container = textLayerRef.current;
-    if (!container) {
-      setSelectionBar(null);
-      return;
-    }
+    const place = () => {
+      const page = paper.getBoundingClientRect();
+      const view = scroller.getBoundingClientRect();
+      const gap = 8;
+      // The visible part of the page, in page coordinates
+      const minX = Math.max(view.left - page.left, 0) + gap;
+      const maxX = Math.min(view.left + scroller.clientWidth - page.left, page.width) - gap - bar.offsetWidth;
+      const minY = Math.max(view.top - page.top, 0) + gap;
+      const maxY = Math.min(view.bottom - pillSpace - page.top, page.height) - gap - bar.offsetHeight;
+      const selTop = (first.y / 100) * page.height;
+      const selBottom = ((last.y + last.height) / 100) * page.height;
 
-    // Ensure the selection is actually within this page's text layer
-    const anchorNode = sel.anchorNode;
-    const focusNode = sel.focusNode;
-    if (
-      (!anchorNode || !container.contains(anchorNode)) &&
-      (!focusNode || !container.contains(focusNode))
-    ) {
-      setSelectionBar(null);
-      return;
-    }
-
-    if (sel.rangeCount === 0) {
-      setSelectionBar(null);
-      return;
-    }
-
-    const range = sel.getRangeAt(0);
-    const rects = Array.from(range.getClientRects());
-    if (rects.length === 0) {
-      setSelectionBar(null);
-      return;
-    }
-
-    const pageBox = container.getBoundingClientRect();
-    if (pageBox.width === 0 || pageBox.height === 0) return;
-
-    // Position the bar relative to the selection rects
-    const topRect = rects.reduce((a, b) => (a.top < b.top ? a : b));
-    const bottomRect = rects.reduce((a, b) => (a.bottom > b.bottom ? a : b));
-
-    // Center X based on selection
-    const barXPercent = (((topRect.left + topRect.right) / 2 - pageBox.left) / pageBox.width) * 100;
-
-    // Check if there is enough space above the selection on this page (at least 48px)
-    const spaceAbove = topRect.top - pageBox.top;
-    let targetYPercent: number;
-
-    if (spaceAbove >= 48) {
-      // Place bar 42px above the top of the selection
-      targetYPercent = ((topRect.top - pageBox.top - 42) / pageBox.height) * 100;
-    } else {
-      // Place bar 10px below the bottom of the selection
-      targetYPercent = ((bottomRect.bottom - pageBox.top + 10) / pageBox.height) * 100;
-    }
-
-    setSelectionBar({
-      x: Math.min(Math.max(barXPercent, 10), 90),
-      y: Math.min(Math.max(targetYPercent, 1), 94),
-      text: sel.toString(),
-      rects,
-    });
-  }, [toolMode]);
+      const above = selTop - gap - bar.offsetHeight;
+      const below = selBottom + gap;
+      const isOffScreen = selBottom < view.top - page.top || selTop > view.bottom - page.top;
+      let line = first;
+      let top = above;
+      if (!isOffScreen && above < minY) {
+        if (below <= maxY) [top, line] = [below, last];
+        else top = Math.max(minY, Math.min(above, maxY));
+      }
+      const center = ((line.x + line.width / 2) / 100) * page.width;
+      bar.style.top = `${top}px`;
+      bar.style.left = `${Math.max(minX, Math.min(center - bar.offsetWidth / 2, maxX))}px`;
+    };
+    place();
+    scroller.addEventListener('scroll', place, { passive: true });
+    window.addEventListener('resize', place);
+    return () => {
+      scroller.removeEventListener('scroll', place);
+      window.removeEventListener('resize', place);
+    };
+  }, [selectionBar, pageSize]);
 
   // Debounced selectionchange listener for mobile handle dragging
   const selectionDebounceRef = useRef<any>(null);
@@ -608,37 +727,54 @@ function PDFPageItemInner({
   useEffect(() => {
     if (toolMode !== 'view') return;
 
+    const handlePointerDown = () => {
+      mouseHeldRef.current = true;
+    };
     const handlePointerEnd = () => {
+      mouseHeldRef.current = false;
       setTimeout(updateSelectionBar, 50);
     };
 
-    window.addEventListener('mouseup', handlePointerEnd);
-    window.addEventListener('touchend', handlePointerEnd);
+    // Capture phase: the action bar stops these events from bubbling
+    window.addEventListener('mousedown', handlePointerDown, true);
+    window.addEventListener('mouseup', handlePointerEnd, true);
+    window.addEventListener('touchend', handlePointerEnd, true);
 
     return () => {
-      window.removeEventListener('mouseup', handlePointerEnd);
-      window.removeEventListener('touchend', handlePointerEnd);
+      mouseHeldRef.current = false;
+      window.removeEventListener('mousedown', handlePointerDown, true);
+      window.removeEventListener('mouseup', handlePointerEnd, true);
+      window.removeEventListener('touchend', handlePointerEnd, true);
     };
   }, [toolMode, updateSelectionBar]);
 
   // ── Filtered annotation data for this page ─────────────────────────────────
-  const pageHighlights = highlights.filter((h) => h.page === pageNum);
+  const pageAspect = base ? base.w / base.h : 1;
+  const pageHighlights = useMemo(
+    () =>
+      highlights
+        .filter((h) => h.page === pageNum)
+        // Highlights saved by earlier versions hold every piece of text twice, and empty boxes.
+        // Only pieces that touch are joined: a gap may have been made with the eraser.
+        .map((h) => (h.rects?.length ? { ...h, rects: mergeLineRects(h.rects, pageAspect, 0.1) } : h)),
+    [highlights, pageNum, pageAspect]
+  );
   const pageNotes = notes.filter((n) => n.page === pageNum);
   const pageInkStrokes = inkStrokes.filter((s) => s.page === pageNum);
   const pageShapes = shapes.filter((s) => s.page === pageNum);
   const pageTextBoxes = textBoxes.filter((t) => t.page === pageNum);
 
-  const getRelPos = (e: React.MouseEvent<HTMLElement> | React.TouchEvent<HTMLElement>) => {
+  /** Strokes cover the same part of the page at every zoom and screen size */
+  const strokeWidthOnPage = (stroke: InkStroke, width: number) =>
+    // Older strokes do not say how wide the page was; most were drawn at 100% zoom
+    stroke.width * (stroke.pageWidth ? width / stroke.pageWidth : zoom);
+
+  const getRelPos = (e: { clientX: number; clientY: number }) => {
     if (!overlayRef.current) return { x: 0, y: 0 };
     const rect = overlayRef.current.getBoundingClientRect();
-    if ('touches' in e && e.touches.length > 0) {
-      return { x: e.touches[0].clientX - rect.left, y: e.touches[0].clientY - rect.top };
-    } else if ('changedTouches' in e && e.changedTouches.length > 0) {
-      return { x: e.changedTouches[0].clientX - rect.left, y: e.changedTouches[0].clientY - rect.top };
-    }
-    const me = e as React.MouseEvent<HTMLElement>;
-    return { x: me.clientX - rect.left, y: me.clientY - rect.top };
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   };
+  type PointerLike = { clientX: number; clientY: number };
 
   const drawOnInkCanvas = (
     x: number,
@@ -678,19 +814,32 @@ function PDFPageItemInner({
   const isHighlighter = toolMode === 'highlight';
   const currentStrokeWidth = isHighlighter ? hlWidth : inkWidth;
   const currentOpacity = isHighlighter ? 0.35 : 1.0;
+  const strokeColor = isHighlighter ? hlColor : annotColor;
 
-  const onStrokeDown = (e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
+  const onStrokeDown = (e: PointerLike) => {
     const { x, y } = getRelPos(e);
     setInkDrawing(true);
     inkPointsRef.current = [{ x, y }];
-    drawOnInkCanvas(x, y, true, currentStrokeWidth, annotColor, currentOpacity);
+    drawOnInkCanvas(x, y, true, currentStrokeWidth, strokeColor, currentOpacity);
   };
 
-  const onStrokeMove = (e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
+  const onStrokeMove = (e: PointerLike) => {
     if (!inkDrawing) return;
     const { x, y } = getRelPos(e);
     inkPointsRef.current.push({ x, y });
-    drawOnInkCanvas(x, y, false, currentStrokeWidth, annotColor, currentOpacity);
+    if (isHighlighter) {
+      // Stroking each segment of a translucent path again darkened where it overlapped
+      clearInkCanvas();
+      const [first, ...rest] = inkPointsRef.current;
+      drawOnInkCanvas(first.x, first.y, true, currentStrokeWidth, strokeColor, currentOpacity);
+      const ctx = inkCanvasRef.current?.getContext('2d');
+      if (ctx) {
+        for (const p of rest) ctx.lineTo(p.x, p.y);
+        ctx.stroke();
+      }
+    } else {
+      drawOnInkCanvas(x, y, false, currentStrokeWidth, strokeColor, currentOpacity);
+    }
   };
 
   const onStrokeUp = () => {
@@ -706,8 +855,9 @@ function PDFPageItemInner({
           x: pxToPercent(p.x, rect.width),
           y: pxToPercent(p.y, rect.height),
         })),
-        color: annotColor,
+        color: strokeColor,
         width: currentStrokeWidth,
+        pageWidth: rect.width,
         opacity: currentOpacity,
         isHighlight: isHighlighter,
         createdAt: new Date().toISOString(),
@@ -717,63 +867,79 @@ function PDFPageItemInner({
   };
 
   // ── Eraser ────────────────────────────────────────────────────────────────
-  const onEraserDown = (e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
-    const { x, y } = getRelPos(e);
-    setEraserActive(true);
-    setEraserPos({ x, y });
-    eraserPathRef.current = [{ x, y }];
+  // While the eraser is down, the page shows `erasing`; the result is saved on release.
+  const eraserRef = useRef<{ before: Erasable; after: Erasable; last: { x: number; y: number } } | null>(null);
+
+  const sweepEraser = (to: { x: number; y: number }) => {
+    const job = eraserRef.current;
+    if (!job) return;
+    job.after = erase(job.after, {
+      from: job.last,
+      to,
+      radius: eraserRadius,
+      mode: eraserMode,
+      w: pageSize.w,
+      h: pageSize.h,
+      strokeWidth: (stroke) => strokeWidthOnPage(stroke, pageSize.w),
+    });
+    job.last = to;
+    setErasing(job.after);
   };
 
-  const onEraserMove = (e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
-    const { x, y } = getRelPos(e);
-    setEraserPos({ x, y });
-    if (!eraserActive) return;
-    eraserPathRef.current.push({ x, y });
+  const onEraserDown = (e: PointerLike) => {
+    const pos = getRelPos(e);
+    const before = { inkStrokes: pageInkStrokes, highlights: pageHighlights, shapes: pageShapes };
+    eraserRef.current = { before, after: before, last: pos };
+    setEraserPos(pos);
+    sweepEraser(pos);
   };
 
-  const onEraserUp = useCallback(() => {
-    if (!eraserActive || !overlayRef.current) return;
-    setEraserActive(false);
-    const rect = overlayRef.current.getBoundingClientRect();
-    const W = rect.width;
-    const H = rect.height;
+  const onEraserMove = (e: PointerLike) => {
+    const pos = getRelPos(e);
+    setEraserPos(pos);
+    sweepEraser(pos);
+  };
 
-    const eraserPctPath = eraserPathRef.current.map((p) => ({
-      x: pxToPercent(p.x, W),
-      y: pxToPercent(p.y, H),
-    }));
+  const onEraserUp = () => {
+    const job = eraserRef.current;
+    eraserRef.current = null;
+    setErasing(null);
+    if (!job) return;
+    // Untouched annotations are still the same objects
+    const changes = <T extends { id: string }>(before: T[], after: T[]) => ({
+      removed: before.filter((item) => !after.includes(item)),
+      added: after.filter((item) => !before.includes(item)),
+    });
+    const ink = changes(job.before.inkStrokes, job.after.inkStrokes);
+    ink.removed.forEach((s) => onDeleteInkStroke(s.id));
+    ink.added.forEach((s) => onAddInkStroke(s));
+    const shape = changes(job.before.shapes, job.after.shapes);
+    shape.removed.forEach((s) => onDeleteShape(s.id));
+    shape.added.forEach((s) => onAddShape(s));
+    const highlight = changes(job.before.highlights, job.after.highlights);
+    highlight.removed.forEach((h) => onDeleteHighlight(h.id));
+    highlight.added.forEach((h) => {
+      const layer = textLayerRef.current;
+      // The list of highlights shows the text that is still marked
+      const text = h.text && h.rects && layer && textReady ? textInRects(layer, h.rects) : '';
+      onAddHighlight(text ? { ...h, text } : h);
+    });
+  };
 
-    const radiusPctX = pxToPercent(eraserRadius, W);
-    const radiusPctY = pxToPercent(eraserRadius, H);
-
-    const strokesToDelete = pageInkStrokes.filter((stroke) =>
-      stroke.points.some((sp) =>
-        eraserPctPath.some((ep) => {
-          const dx = (sp.x - ep.x) / radiusPctX;
-          const dy = (sp.y - ep.y) / radiusPctY;
-          return dx * dx + dy * dy <= 1;
-        })
-      )
-    );
-
-    strokesToDelete.forEach((s) => onDeleteInkStroke(s.id));
-    eraserPathRef.current = [];
-  }, [eraserActive, pageInkStrokes, onDeleteInkStroke]);
-
+  // The ring hides when the pointer leaves the page; a captured drag keeps going
   const onEraserLeave = () => {
-    setEraserPos(null);
-    if (eraserActive) onEraserUp();
+    if (activePointer.current === null) setEraserPos(null);
   };
 
   // ── Shapes ────────────────────────────────────────────────────────────────
-  const onShapeDown = (e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
+  const onShapeDown = (e: PointerLike) => {
     const { x, y } = getRelPos(e);
     setIsDrawing(true);
     setDragStart({ x, y });
     setDragRect({ x, y, w: 0, h: 0 });
   };
 
-  const onShapeMove = (e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
+  const onShapeMove = (e: PointerLike) => {
     if (!isDrawing || !dragStart) return;
     const { x, y } = getRelPos(e);
     setDragRect({
@@ -807,7 +973,7 @@ function PDFPageItemInner({
   };
 
   const handlePointerAction = (
-    e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>,
+    e: PointerLike,
     phase: 'down' | 'move' | 'up'
   ) => {
     if (toolMode === 'view') return;
@@ -826,33 +992,39 @@ function PDFPageItemInner({
     }
   };
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => handlePointerAction(e, 'down');
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => handlePointerAction(e, 'move');
-  const handleMouseUp = () => handlePointerAction({} as any, 'up');
+  // Pointer events cover mouse, touch and pen. The pointer is captured while a stroke
+  // or shape is drawn, so releasing it outside the page still ends the stroke; with
+  // mouse events, the tool kept drawing after a release outside the page.
+  const activePointer = useRef<number | null>(null);
+  const isDragTool = toolMode === 'highlight' || toolMode === 'ink' || toolMode === 'eraser' || toolMode === 'shape';
 
-  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (toolMode === 'view') return;
-    e.preventDefault();
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragTool || activePointer.current !== null) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.target !== e.currentTarget && (e.target as HTMLElement).closest('textarea, button, input')) return;
+    activePointer.current = e.pointerId;
+    e.currentTarget.setPointerCapture(e.pointerId);
     handlePointerAction(e, 'down');
   };
 
-  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (toolMode === 'view') return;
-    e.preventDefault();
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (toolMode === 'eraser' && activePointer.current === null) {
+      setEraserPos(getRelPos(e)); // hover ring
+      return;
+    }
+    if (activePointer.current !== e.pointerId) return;
     handlePointerAction(e, 'move');
   };
 
-  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (toolMode === 'view') return;
-    e.preventDefault();
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointer.current !== e.pointerId) return;
+    activePointer.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     handlePointerAction(e, 'up');
-    if (toolMode === 'note' || toolMode === 'textbox') {
-      placeTextOrNote(e, toolMode);
-    }
   };
 
   const placeTextOrNote = (
-    e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>,
+    e: PointerLike,
     mode: 'note' | 'textbox'
   ) => {
     const { x, y } = getRelPos(e);
@@ -1003,7 +1175,7 @@ function PDFPageItemInner({
         d={d}
         fill="none"
         stroke={stroke.color}
-        strokeWidth={stroke.width}
+        strokeWidth={strokeWidthOnPage(stroke, svgW)}
         strokeLinecap="round"
         strokeLinejoin="round"
         opacity={stroke.opacity ?? 1}
@@ -1051,104 +1223,66 @@ function PDFPageItemInner({
     toolMode === 'view' ? { pointerEvents: 'none' } : { pointerEvents: 'auto' };
 
   // ── Highlight from text selection ─────────────────────────────────────────
-  const handleSelectionHighlight = useCallback(() => {
-    if (!selectionBar || !textLayerRef.current) return;
-    const pageBox = textLayerRef.current.getBoundingClientRect();
-    const pw = pageBox.width;
-    const ph = pageBox.height;
-
-    const rects = selectionBar.rects.map(r => ({
-      x: ((r.left - pageBox.left) / pw) * 100,
-      y: ((r.top - pageBox.top) / ph) * 100,
-      width: ((r.right - r.left) / pw) * 100,
-      height: ((r.bottom - r.top) / ph) * 100,
-    }));
-
-    // Merge all rects into a single bounding box (simplest correct approach)
-    const merged = selectionBar.rects.reduce(
-      (acc, r) => ({
-        left: Math.min(acc.left, r.left),
-        top: Math.min(acc.top, r.top),
-        right: Math.max(acc.right, r.right),
-        bottom: Math.max(acc.bottom, r.bottom),
-      }),
-      { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }
-    );
-
-    const x = ((merged.left - pageBox.left) / pw) * 100;
-    const y = ((merged.top - pageBox.top) / ph) * 100;
-    const width = ((merged.right - merged.left) / pw) * 100;
-    const height = ((merged.bottom - merged.top) / ph) * 100;
-
-    onAddHighlight({
-      id: `hl-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-      page: pageNum,
-      x: Math.max(0, x),
-      y: Math.max(0, y),
-      width: Math.min(100 - Math.max(0, x), width),
-      height: Math.min(100 - Math.max(0, y), height),
-      color: 'rgba(250,200,0,0.35)',
-      text: selectionBar.text,
-      createdAt: new Date().toISOString(),
-      rects,
-    } as any);
-
-    window.getSelection()?.removeAllRanges();
-    setSelectionBar(null);
-  }, [selectionBar, pageNum, onAddHighlight]);
-
-  const handleSelectionCopy = useCallback(() => {
+  const handleSelectionHighlight = () => {
     if (!selectionBar) return;
-    const text = selectionBar.text;
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).catch(() => {
-        // Fallback for mobile WebViews without clipboard permissions
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); } catch { /* ignore */ }
-        document.body.removeChild(ta);
-      });
+    // One highlight per page, each with its own lines and text
+    for (const { page, rects, text } of selectionBar.pages) {
+      const x = Math.min(...rects.map((r) => r.x));
+      const y = Math.min(...rects.map((r) => r.y));
+      onAddHighlight({
+        id: `hl-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+        page,
+        x,
+        y,
+        width: Math.max(...rects.map((r) => r.x + r.width)) - x,
+        height: Math.max(...rects.map((r) => r.y + r.height)) - y,
+        color: withAlpha(hlColor, 0.4),
+        text,
+        createdAt: new Date().toISOString(),
+        rects,
+      } as any);
     }
     window.getSelection()?.removeAllRanges();
     setSelectionBar(null);
-  }, [selectionBar]);
+  };
 
-  const handleSelectionNote = useCallback(() => {
+  const handleSelectionCopy = () => {
     if (!selectionBar) return;
-    setNotePopup({ x: selectionBar.x, y: selectionBar.y });
+    void copyText(selectionBar.text);
+    window.getSelection()?.removeAllRanges();
+    setSelectionBar(null);
+  };
+
+  const handleSelectionNote = () => {
+    if (!selectionBar) return;
+    // The pin goes in front of the first selected line
+    const { x, y, height } = selectionBar.rects[0];
+    setNotePopup({ x: Math.max(2, x - (16 / pageSize.w) * 100), y: y + height / 2 });
     setNoteText(selectionBar.text);
     window.getSelection()?.removeAllRanges();
     setSelectionBar(null);
-  }, [selectionBar]);
+  };
 
   return (
     <div
       ref={pageContainerRef}
       data-page-number={pageNum}
-      className="pdf-page-container flex flex-col items-center mb-6 relative"
+      className={`pdf-page-container flex flex-col relative ${PAGE_GAP_CLASS}`}
     >
-      {/* Page indicator pill above each page in continuous scroll */}
-      <div className="text-[11px] font-mono font-medium text-zinc-400 mb-1.5 self-start ml-2 flex items-center gap-1.5 opacity-75">
-        <span className="w-2 h-2 rounded-full bg-amber-500/60 inline-block" />
-        Page {pageNum}
-      </div>
-
+      {/* No border: a border made the box 2px larger than the canvas and overlays inside it.
+          mx-auto centers the page when it fits; when zoomed wider than the viewport the
+          margins collapse to 0 so the left edge stays reachable by scrolling (items-center
+          would push the overflow past the scroll origin, where it can't be reached). */}
       <div
-        className="relative rounded-lg shadow-xl border border-zinc-200 dark:border-zinc-800 bg-white transition-all overflow-hidden"
+        className="pdf-paper relative mx-auto bg-white overflow-hidden"
         style={{
           width: pageSize.w > 0 ? pageSize.w : '100%',
           height: pageSize.h > 0 ? pageSize.h : 900,
-          minHeight: 400,
         }}
+        aria-label={`Page ${pageNum}`}
       >
-        {/* Placeholder skeleton — only shown on first load, never after re-renders */}
-        {!rendered && !hasEverRendered.current && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-100 dark:bg-zinc-900/60 animate-pulse text-zinc-400">
-            <span className="text-xs font-mono">Loading page {pageNum}…</span>
-          </div>
-        )}
+        {/* Blank paper until the first picture is ready */}
+        {!rendered && <div className={`absolute inset-0 ${darkMode ? 'bg-stone-800' : 'bg-white'}`} />}
 
         {/* 1 ── PDF Page Canvas */}
         <canvas
@@ -1166,18 +1300,48 @@ function PDFPageItemInner({
         <div
           ref={textLayerRef}
           className="textLayer selection:text-transparent"
-          onMouseUp={updateSelectionBar}
-          onTouchEnd={() => setTimeout(updateSelectionBar, 50)}
         />
+
+        {/* 1c ── Find-bar matches, under the text layer so text stays selectable */}
+        {marks.length > 0 && (
+          <div className="absolute inset-0 z-[4] pointer-events-none">
+            {marks.map((m, i) => (
+              <div
+                key={i}
+                data-active-mark={m.active || undefined}
+                className={`pdf-search-mark ${m.active ? 'is-active' : ''}`}
+                style={{ left: `${m.x}%`, top: `${m.y}%`, width: `${m.w}%`, height: `${m.h}%` }}
+              />
+            ))}
+          </div>
+        )}
+
+        {/* 1d ── Links inside the document; only in view mode, so drawing tools reach the page */}
+        {toolMode === 'view' &&
+          links.map((l, i) => (
+            <a
+              key={i}
+              className="pdf-link absolute z-[6]"
+              style={{ left: `${l.x}%`, top: `${l.y}%`, width: `${l.w}%`, height: `${l.h}%` }}
+              href={l.url || '#'}
+              target={l.url ? '_blank' : undefined}
+              rel={l.url ? 'noopener noreferrer' : undefined}
+              title={l.url || undefined}
+              onClick={(e) => {
+                if (l.url) return;
+                e.preventDefault();
+                onNavigateDest(l.dest);
+              }}
+            />
+          ))}
 
         {/* Selection Action Bar */}
         {selectionBar && toolMode === 'view' && (
           <div
+            ref={selectionBarRef}
             className="text-selection-bar"
-            style={{
-              left: `${selectionBar.x}%`,
-              top: `${selectionBar.y}%`,
-            }}
+            role="toolbar"
+            aria-label="Selected text"
             onMouseDown={(e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -1186,41 +1350,26 @@ function PDFPageItemInner({
               e.stopPropagation();
             }}
           >
-            <button
-              className="selbar-highlight"
-              title="Highlight selected text"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-              }}
-              onClick={handleSelectionHighlight}
-            >
-              ✦ Highlight
-            </button>
-            <div className="selbar-sep" />
-            <button
-              className="selbar-copy"
-              title="Copy selected text"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-              }}
-              onClick={handleSelectionCopy}
-            >
-              ⌘ Copy
-            </button>
-            <div className="selbar-sep" />
-            <button
-              className="selbar-note"
-              title="Add note from selection"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-              }}
-              onClick={handleSelectionNote}
-            >
-              ✎ Note
-            </button>
+            {(
+              [
+                ['Highlight', <span key="s" className="selbar-swatch" style={{ backgroundColor: hlColor }} />, handleSelectionHighlight],
+                ['Copy', <Copy key="c" size={14} />, handleSelectionCopy],
+                ['Add note', <MessageSquare key="n" size={14} />, handleSelectionNote],
+              ] as const
+            ).map(([label, icon, action]) => (
+              <button
+                key={label}
+                title={label}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onClick={action}
+              >
+                {icon}
+                <span>{label}</span>
+              </button>
+            ))}
           </div>
         )}
 
@@ -1235,7 +1384,7 @@ function PDFPageItemInner({
             style={{ overflow: 'visible', pointerEvents: 'none' }}
           >
             {/* Legacy rect highlights */}
-            {pageHighlights.map((h) => {
+            {(erasing?.highlights ?? pageHighlights).map((h) => {
               if (h.rects && h.rects.length > 0) {
                 return (
                   <g
@@ -1281,10 +1430,10 @@ function PDFPageItemInner({
             })}
 
             {/* Ink strokes + freehand highlights */}
-            {pageInkStrokes.map((s) => inkSvgPath(s, pageSize.w, pageSize.h))}
+            {(erasing?.inkStrokes ?? pageInkStrokes).map((s) => inkSvgPath(s, pageSize.w, pageSize.h))}
 
             {/* Shapes */}
-            {pageShapes.map((s) =>
+            {(erasing?.shapes ?? pageShapes).map((s) =>
               renderSvgShape(s, pageSize.w, pageSize.h, toolMode === 'view')
             )}
 
@@ -1304,13 +1453,11 @@ function PDFPageItemInner({
         {/* pointer-events: none in view mode — lets the text layer receive events for selection */}
         <div
           ref={overlayRef}
-          onMouseDown={handleMouseDown}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onMouseLeave={toolMode === 'eraser' ? onEraserLeave : undefined}
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={handlePointerEnd}
+          onPointerLeave={toolMode === 'eraser' ? onEraserLeave : undefined}
           onClick={handleOverlayClick}
           className={`absolute inset-0 z-30 ${toolMode !== 'view' ? 'touch-drawing-surface select-none' : ''}`}
           style={{ ...cursorStyle, ...overlayPointerEvents }}
@@ -1374,11 +1521,11 @@ function PDFPageItemInner({
                 e.stopPropagation();
                 onSelectNote(note);
               }}
-              className="absolute z-40 p-1.5 rounded-full bg-[#fa5d19] hover:bg-[#ff7a3d] border-2 border-white text-white shadow-md cursor-pointer transition-transform hover:scale-110 pointer-events-auto"
+              className="absolute z-40 p-1.5 rounded-full bg-brand hover:bg-brand-hover border-2 border-white text-white shadow-md cursor-pointer transition-transform hover:scale-110 pointer-events-auto"
               style={{ left: `${note.x}%`, top: `${note.y}%`, transform: 'translate(-50%,-50%)', pointerEvents: 'auto' }}
               title="Click to view note"
             >
-              <MessageSquare size={12} className="fill-white" />
+              <MessageSquare size={12} className="fill-current" />
             </div>
           ))}
 
@@ -1420,8 +1567,9 @@ function PDFPageItemInner({
               onMouseDown={(e) => e.stopPropagation()}
               className="absolute z-50 p-4 w-64 rounded-xl shadow-2xl border border-(--color-outline-variant) bg-(--color-surface) text-(--color-on-surface) pointer-events-auto"
               style={{
-                left: `${Math.max(2, Math.min(notePopup.x, 70))}%`,
-                top: `${Math.max(2, Math.min(notePopup.y, 80))}%`,
+                // 16rem wide and about 11rem high: kept whole inside the page, on phones too
+                left: `max(8px, min(${notePopup.x}%, calc(100% - 16.5rem)))`,
+                top: `max(8px, min(${notePopup.y}%, calc(100% - 11.5rem)))`,
                 pointerEvents: 'auto',
               }}
             >
