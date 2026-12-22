@@ -1,16 +1,8 @@
 import { useState } from 'react';
-import {
-  Highlighter,
-  MessageSquare,
-  Search,
-  Trash2,
-  ExternalLink,
-  Tag,
-  Pen,
-  Square,
-  Type,
-  X,
-} from 'lucide-react';
+import { motion } from 'motion/react';
+import { stagger, listItem } from '../lib/motion';
+import { Search, Trash2, X } from 'lucide-react';
+import AssetSlot from './library/AssetSlot';
 import { Highlight, StickyNote, InkStroke, ShapeAnnotation, TextBox } from '../types';
 
 interface AnnotationPanelProps {
@@ -79,7 +71,7 @@ export default function AnnotationPanel({
         type: 'highlight',
         page: s.page,
         color: s.color,
-        text: `Freehand highlight`,
+        text: 'Drawn by hand',
         createdAt: s.createdAt,
       })
     );
@@ -106,7 +98,7 @@ export default function AnnotationPanel({
         type: 'ink',
         page: s.page,
         color: s.color,
-        text: `Pen stroke (${s.points.length} pts)`,
+        text: 'Pen stroke',
         createdAt: s.createdAt,
       })
     );
@@ -119,7 +111,7 @@ export default function AnnotationPanel({
         type: 'shape',
         page: s.page,
         color: s.color,
-        text: `${s.kind.charAt(0).toUpperCase() + s.kind.slice(1)} shape`,
+        text: { rect: 'Rectangle', circle: 'Circle', line: 'Line', arrow: 'Arrow' }[s.kind],
         createdAt: s.createdAt,
       })
     );
@@ -159,160 +151,133 @@ export default function AnnotationPanel({
     else if (item.type === 'text') onDeleteTextBox(item.id);
   };
 
-  const typeIcon = (type: MergedEntry['type']) => {
-    switch (type) {
-      case 'highlight': return <Highlighter size={12} className="text-[#fa5d19]" />;
-      case 'note': return <MessageSquare size={12} className="text-[#3b82f6]" />;
-      case 'ink': return <Pen size={12} className="text-[#9061ff]" />;
-      case 'shape': return <Square size={12} className="text-[#10b981]" />;
-      case 'text': return <Type size={12} className="text-[#ec4899]" />;
-    }
-  };
-
   const typeLabel = (type: MergedEntry['type']) => {
     switch (type) {
-      case 'highlight': return 'HIGHLIGHT';
-      case 'note': return 'STICKY NOTE';
-      case 'ink': return 'INK';
-      case 'shape': return 'SHAPE';
-      case 'text': return 'TEXT BOX';
+      case 'highlight': return 'Highlight';
+      case 'note': return 'Note';
+      case 'ink': return 'Drawing';
+      case 'shape': return 'Shape';
+      case 'text': return 'Text box';
     }
   };
 
   const filters: { id: AnnotationFilter; label: string }[] = [
     { id: 'all', label: 'All' },
-    { id: 'highlights', label: 'HL' },
+    { id: 'highlights', label: 'Highlights' },
     { id: 'notes', label: 'Notes' },
-    { id: 'ink', label: 'Ink' },
+    { id: 'ink', label: 'Drawings' },
     { id: 'shapes', label: 'Shapes' },
-    { id: 'text', label: 'Text' },
+    { id: 'text', label: 'Text boxes' },
   ];
 
+  // Filters without entries are left out, so the row stays short
+  const count = (id: AnnotationFilter) => {
+    if (id === 'highlights') return highlights.length + inkStrokes.filter((s) => s.isHighlight).length;
+    if (id === 'notes') return notes.length;
+    if (id === 'ink') return inkStrokes.filter((s) => !s.isHighlight).length;
+    if (id === 'shapes') return shapes.length;
+    if (id === 'text') return textBoxes.length;
+    return highlights.length + notes.length + inkStrokes.length + shapes.length + textBoxes.length;
+  };
+  const total = count('all');
+
   return (
-    <div
-      className={`w-72 h-full flex flex-col border-l border-[var(--color-outline-variant)] bg-[var(--color-surface)] text-[var(--color-on-surface)] select-none shadow-2xl transition-colors duration-200`}
+    <aside
+      aria-label="Notes and highlights"
+      className="w-[min(340px,88vw)] h-full flex flex-col bg-[var(--surface-muted)] text-[var(--text)] border-l border-[var(--line)] overflow-hidden"
     >
-      {/* Header */}
-      <div className="p-4 pb-3 border-b border-[var(--color-outline-variant)] flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Tag size={15} className="text-[#fa5d19]" />
-          <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--color-on-surface)]">
-            Annotations
-          </h2>
-          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-[var(--color-surface-container-high)] text-zinc-400">
-            {mergedAnnotations.length}
-          </span>
-        </div>
+      <div className="h-[calc(3.5rem+var(--safe-top))] md:h-14 pt-[var(--safe-top)] md:pt-0 pl-5 pr-2.5 flex items-center justify-between shrink-0">
+        <h2 className="text-[17px] font-semibold tracking-[-0.01em]">Notes and highlights</h2>
         {onClose && (
           <button
             onClick={onClose}
-            className="p-1 rounded-md text-zinc-400 hover:text-[var(--color-on-surface)] hover:bg-[var(--color-surface-container-high)] transition-colors"
+            aria-label="Close"
+            className="w-10 h-10 rounded-full grid place-items-center text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-black/[.05] dark:hover:bg-white/10 cursor-pointer"
           >
-            <X size={14} />
+            <X size={18} />
           </button>
         )}
       </div>
 
-      {/* Filter Tabs & Search */}
-      <div className="p-3 space-y-2 border-b border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)]">
-        <div className="flex items-center gap-1 bg-[var(--color-surface-container-high)] p-1 rounded-xl">
-          {filters.map((f) => (
-            <button
-              key={f.id}
-              onClick={() => setFilter(f.id)}
-              className={`flex-1 py-1 text-[10px] font-bold rounded-lg transition-all ${
-                filter === f.id
-                  ? 'bg-[var(--color-surface)] text-[var(--color-on-surface)] shadow-xs'
-                  : 'text-zinc-400 hover:text-[var(--color-on-surface)]'
-              }`}
-            >
-              {f.label}
-            </button>
-          ))}
+      {total > 0 && (
+        <div className="px-4 pb-3 space-y-2.5 shrink-0">
+          <div className="relative">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" size={16} />
+            <input
+              type="text"
+              aria-label="Search notes and highlights"
+              placeholder="Search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full h-10 rounded-full bg-black/[.05] dark:bg-white/[.07] pl-10 pr-4 text-[14px] placeholder:text-[var(--text-muted)] outline-none focus:ring-2 ring-[var(--text)]"
+            />
+          </div>
+          <div className="flex gap-1 overflow-x-auto no-scrollbar -mx-4 px-4" role="group" aria-label="Show">
+            {filters
+              .filter((f) => f.id === 'all' || f.id === filter || count(f.id) > 0)
+              .map((f) => (
+                <button
+                  key={f.id}
+                  aria-pressed={filter === f.id}
+                  onClick={() => setFilter(f.id)}
+                  className={`shrink-0 h-8 px-3 rounded-full text-[13px] cursor-pointer transition-colors ${
+                    filter === f.id
+                      ? 'bg-[#16150f] dark:bg-white text-white dark:text-black font-medium'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-black/[.05] dark:hover:bg-white/10'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+          </div>
         </div>
+      )}
 
-        <div className="relative">
-          <Search className="absolute left-2.5 top-2.5 text-zinc-400" size={12} />
-          <input
-            type="text"
-            placeholder="Search annotations…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="input-field w-full pl-8 pr-3 !py-1.5 text-xs"
-          />
-        </div>
-      </div>
-
-      {/* List */}
-      <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-2 custom-scrollbar">
-        {sorted.length === 0 ? (
-          <div className="py-12 text-center flex flex-col items-center justify-center">
-            <MessageSquare size={24} className="text-zinc-300 dark:text-zinc-700 mb-2" />
-            <p className="text-xs text-zinc-400 font-medium">No annotations found</p>
-            <p className="text-[10px] text-zinc-400 mt-1 max-w-[170px]">
-              Use the toolbar tools to highlight, draw, or add notes.
+      <motion.div
+        key={filter}
+        variants={stagger(0.03)}
+        initial="hidden"
+        animate="show"
+        className="flex-1 overflow-y-auto custom-scrollbar px-3 pb-[calc(1rem+var(--safe-bottom))] space-y-2"
+      >
+        {total === 0 ? (
+          <div className="pt-8 px-4 flex flex-col items-center text-center">
+            <AssetSlot file="notes-empty.webp" className="w-36 h-36 mb-4" />
+            <p className="text-[17px] font-medium">Nothing marked yet</p>
+            <p className="mt-1.5 text-[15px] leading-relaxed text-[var(--text-muted)]">
+              Select text on a page and choose Highlight or Add note. It shows up here.
             </p>
           </div>
+        ) : sorted.length === 0 ? (
+          <p className="pt-10 text-center text-[15px] text-[var(--text-muted)]">Nothing matches your search.</p>
         ) : (
           sorted.map((item) => (
-            <div
-              key={item.id}
-              onClick={() => onPageSelect(item.page, item.type === 'note' ? item.id : undefined)}
-              className="p-3 rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-lowest)] hover:bg-[var(--color-surface-container-high)] relative text-left group cursor-pointer transition-all duration-150 shadow-xs"
-            >
-              {/* Color stripe */}
-              <div
-                className="absolute left-0 top-3 bottom-3 w-1 rounded-r-full"
-                style={{ backgroundColor: item.color }}
-              />
-              <div className="pl-1.5">
-                <div className="flex items-center justify-between gap-1 mb-1">
-                  <div className="flex items-center gap-1.5">
-                    {typeIcon(item.type)}
-                    <span className="text-[9px] font-bold text-zinc-400 tracking-wide">
-                      {typeLabel(item.type)}
-                    </span>
-                  </div>
-                  <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-md bg-[#fa5d19]/10 text-[#fa5d19]">
-                    P{item.page}
+            <motion.div key={item.id} variants={listItem} className="group relative rounded-2xl bg-[var(--surface)] shadow-[0_1px_2px_rgba(0,0,0,.05)]">
+              <button
+                onClick={() => onPageSelect(item.page, item.type === 'note' ? item.id : undefined)}
+                className="w-full text-left p-3.5 pr-12 rounded-2xl cursor-pointer outline-none focus-visible:ring-2 ring-[var(--text)]"
+              >
+                <span className="flex items-center gap-2 text-[13px] text-[var(--text-muted)]">
+                  {/* Highlights are saved translucent: shown on white they keep their page colour */}
+                  <span className="w-3 h-3 rounded-full bg-white overflow-hidden ring-1 ring-black/10 shrink-0">
+                    <span className="block w-full h-full" style={{ backgroundColor: item.color }} />
                   </span>
-                </div>
-
-                <p className="text-[11px] break-words text-[var(--color-on-surface)] leading-relaxed line-clamp-2">
-                  {item.text}
-                </p>
-
-                <div className="flex items-center justify-between mt-2 pt-1.5 border-t border-[var(--color-outline-variant)]/60">
-                  <span className="text-[9px] font-mono text-zinc-400">
-                    {item.createdAt && !isNaN(new Date(item.createdAt).getTime())
-                      ? new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                      : 'Just now'}
-                  </span>
-                  <div className="flex items-center gap-0.5 opacity-100">
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onPageSelect(item.page, item.type === 'note' ? item.id : undefined);
-                      }}
-                      className="p-1 rounded text-zinc-400 hover:text-[var(--color-on-surface)] transition-colors"
-                      title="Jump to page"
-                    >
-                      <ExternalLink size={11} />
-                    </button>
-                    <button
-                      onClick={(e) => { e.stopPropagation(); handleDelete(item); }}
-                      className="p-1 rounded text-zinc-400 hover:text-red-500 transition-colors"
-                      title="Delete"
-                    >
-                      <Trash2 size={11} />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
+                  {typeLabel(item.type)}, page {item.page}
+                </span>
+                <span className="mt-1.5 font-reading text-[15px] leading-snug break-words line-clamp-3">{item.text}</span>
+              </button>
+              <button
+                onClick={() => handleDelete(item)}
+                aria-label="Delete"
+                title="Delete"
+                className="absolute right-2 top-2 w-9 h-9 rounded-full grid place-items-center text-[var(--text-muted)] hover:text-[#c62f27] dark:hover:text-[#ff8a82] hover:bg-black/[.05] dark:hover:bg-white/10 cursor-pointer"
+              >
+                <Trash2 size={15} />
+              </button>
+            </motion.div>
           ))
         )}
-      </div>
-    </div>
+      </motion.div>
+    </aside>
   );
 }

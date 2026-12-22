@@ -1,6 +1,8 @@
 from typing import List
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 
+MIN_CHUNK_CHARS = 200
+
 
 def markdown_splitter(
     document: str,
@@ -38,18 +40,22 @@ def markdown_splitter(
         separators=["\n\n", "\n", ". ", " ", ""],
     )
 
-    final_chunks: List[str] = []
+    sections = [d.page_content.strip() for d in header_docs] or [document.strip()]
 
-    if header_docs:
-        for doc in header_docs:
-            content = doc.page_content.strip()
-            if len(content) <= chunk_size:
-                final_chunks.append(content)
-            else:
-                sub_chunks = recursive_splitter.split_text(content)
-                final_chunks.extend(sub_chunks)
-    else:
-        # Fallback if markdown has no recognized headers
-        final_chunks = recursive_splitter.split_text(document)
+    # A heading with little text under it is useless on its own ("## 3.2 Results"):
+    # keep it together with the section that follows.
+    merged: List[str] = []
+    for section in filter(None, sections):
+        if merged and len(merged[-1]) < MIN_CHUNK_CHARS and len(merged[-1]) + len(section) + 2 <= chunk_size:
+            merged[-1] = f"{merged[-1]}\n\n{section}"
+        else:
+            merged.append(section)
+    # The last section has no successor, so a short one joins its predecessor
+    if len(merged) > 1 and len(merged[-1]) < MIN_CHUNK_CHARS and len(merged[-2]) + len(merged[-1]) + 2 <= chunk_size:
+        tail = merged.pop()
+        merged[-1] = f"{merged[-1]}\n\n{tail}"
 
-    return [c.strip() for c in final_chunks if c.strip()]
+    chunks: List[str] = []
+    for section in merged:
+        chunks.extend([section] if len(section) <= chunk_size else recursive_splitter.split_text(section))
+    return [c.strip() for c in chunks if c.strip()]

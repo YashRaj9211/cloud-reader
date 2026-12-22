@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { Bookmark, ChevronDown, ChevronRight, ExternalLink } from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
+import { ChevronDown } from 'lucide-react';
 import { SourceCitation } from '../../types';
 
 export interface CitationCardProps {
@@ -14,44 +14,31 @@ export const CitationCard: React.FC<CitationCardProps> = ({
 }) => {
   const [expanded, setExpanded] = useState(false);
 
-  const matchPercent = citation.relevance_score
-    ? Math.round(citation.relevance_score * 100)
-    : null;
-
   return (
-    <div className="rounded-lg border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-900/60 p-2.5 text-xs transition-colors hover:border-stone-300 dark:hover:border-stone-700">
-      <div className="flex items-center justify-between gap-2">
+    <div className="rounded-2xl bg-[var(--surface-muted)] text-[14px] text-[var(--text)]">
+      <div className="flex items-center gap-1 pr-1.5">
         <button
           type="button"
           onClick={() => onJumpToPage(citation.page_number, citation.document_id)}
-          className="flex items-center gap-1.5 font-semibold text-[#fa5d19] hover:underline cursor-pointer group text-left truncate"
+          title={`Go to page ${citation.page_number}`}
+          className="flex-1 min-w-0 flex items-center gap-3 pl-1.5 py-1.5 text-left cursor-pointer group"
         >
-          <Bookmark className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">
-            {citation.document_name || 'Document'} · Page {citation.page_number}
+          <span className="shrink-0 min-w-9 h-9 px-2 rounded-xl bg-[#FFD21F] text-[#1b1a17] grid place-items-center font-semibold tabular-nums">
+            {citation.page_number}
           </span>
-          <ExternalLink className="w-3 h-3 text-[#fa5d19]/70 shrink-0" />
+          <span className="truncate group-hover:underline underline-offset-4">
+            {(citation.document_name || 'Document').replace(/\.pdf$/i, '')}
+          </span>
         </button>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {matchPercent !== null && (
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-stone-200 dark:bg-stone-800 text-stone-700 dark:text-stone-300">
-              {matchPercent}% match
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => setExpanded(!expanded)}
-            className="text-stone-400 hover:text-stone-600 dark:hover:text-stone-200 p-0.5"
-            aria-label="Toggle citation text"
-          >
-            {expanded ? (
-              <ChevronDown className="w-3.5 h-3.5" />
-            ) : (
-              <ChevronRight className="w-3.5 h-3.5" />
-            )}
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => setExpanded(!expanded)}
+          className="w-9 h-9 shrink-0 rounded-full grid place-items-center text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-black/[.05] dark:hover:bg-white/10 cursor-pointer"
+          aria-label={expanded ? 'Hide the passage' : 'Show the passage'}
+          aria-expanded={expanded}
+        >
+          <ChevronDown size={17} className={`transition-transform ${expanded ? 'rotate-180' : ''}`} />
+        </button>
       </div>
 
       <AnimatePresence initial={false}>
@@ -63,9 +50,7 @@ export const CitationCard: React.FC<CitationCardProps> = ({
             transition={{ duration: 0.2 }}
             className="overflow-hidden"
           >
-            <div className="mt-2 pt-2 border-t border-stone-200 dark:border-stone-800 text-stone-600 dark:text-stone-300 font-mono text-[11px] leading-relaxed bg-white/50 dark:bg-stone-950/40 p-2 rounded">
-              "{citation.content}"
-            </div>
+            <p className="px-4 pt-1 pb-4 font-reading text-[15px] leading-relaxed">{citation.content}</p>
           </motion.div>
         )}
       </AnimatePresence>

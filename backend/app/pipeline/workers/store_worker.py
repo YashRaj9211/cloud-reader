@@ -1,19 +1,16 @@
 import asyncio
 import logging
-from datetime import datetime, timezone
 from typing import List, Optional
 
-from app.configs.kafka.config import create_kafka_consumer
-from app.configs.db.config import SessionLocal
-from app.models.document import Document
-from app.models.document_processing import DocumentProcessing
-from app.schema.enums import DocumentStatus
+from app.pipeline.workers.base import run_worker
 from app.pipeline.constants import (
     TOPIC_PDF_EMBEDDED,
     GROUP_STORE,
 )
 from app.pipeline.schemas import PdfEmbeddedEvent
 from app.pipeline.producer import publish_to_dlq
+from app.pipeline.state import finish_run, has_record, is_active_run, update_run
+from app.pipeline.workers.chunk_worker import chunk_id
 from app.services.vector_store_service import (
     ChunkDocument,
     ChunkMetadata,
@@ -41,6 +38,10 @@ async def process_store_message(event_data: dict) -> None:
             batch_idx + 1, total_batches, len(embedded_chunks), doc_id
         )
 
+        if not await asyncio.to_thread(is_active_run, doc_id, embed_event.run_id):
+            logger.info("[StoreWorker] Run for doc %s is no longer active, skipping.", doc_id)
+            return
+
         # 1. Map into ChunkDocument objects for ChromaDB
         chunk_docs: List[ChunkDocument] = []
         for ec in embedded_chunks:
@@ -61,30 +62,32 @@ async def process_store_message(event_data: dict) -> None:
             )
 
         # 2. Upsert chunks into ChromaDB document_chunks collection
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, vector_store_service.upsert_chunks, chunk_docs)
+        await asyncio.to_thread(vector_store_service.upsert_chunks, chunk_docs)
 
-        # 3. Update PostgreSQL status
-        is_final_batch = (batch_idx + 1 >= total_batches)
-        if SessionLocal:
-            db = SessionLocal()
-            try:
-                rec = db.query(DocumentProcessing).filter(DocumentProcessing.document_id == doc_id).first()
-                if rec:
-                    rec.processed_chunks = (rec.processed_chunks or 0) + len(chunk_docs)
-                    if is_final_batch:
-                        rec.status = DocumentStatus.INDEXED
-                        rec.completed_at = datetime.now(timezone.utc)
-                doc = db.query(Document).filter(Document.id == doc_id).first()
-                if doc and is_final_batch:
-                    doc.status = DocumentStatus.INDEXED
-                    doc.indexed_at = datetime.now(timezone.utc)
-                db.commit()
-            except Exception as dbe:
-                logger.error("[StoreWorker] Failed DB update for doc %s: %s", doc_id, dbe)
-                db.rollback()
-            finally:
-                db.close()
+        # 3. Batches of one document arrive in order (same partition key), so the highest
+        #    stored index is the progress. Unlike a counter, it stays right on redelivery.
+        is_final_batch = batch_idx + 1 >= total_batches
+        stored = max(ec.chunk_index for ec in embedded_chunks) + 1
+        if not await asyncio.to_thread(
+            update_run, doc_id, embed_event.run_id, processed_chunks=stored
+        ):
+            logger.info("[StoreWorker] Run for doc %s was cancelled while storing.", doc_id)
+            if not await asyncio.to_thread(has_record, doc_id):
+                # Unindexed or deleted: take back what was just written
+                await asyncio.to_thread(vector_store_service.delete_chunk_ids, [c.id for c in chunk_docs])
+            return
+
+        # 4. Only a complete index becomes INDEXED
+        if is_final_batch:
+            total_chunks = embed_event.total_chunks
+            expected = {chunk_id(doc_id, i) for i in range(total_chunks)}
+            present = await asyncio.to_thread(vector_store_service.get_chunk_ids, doc_id, user_id)
+            missing = len(expected - present)
+            if missing:
+                raise RuntimeError(f"{missing} of {total_chunks} chunks are missing from the vector index.")
+            # Left over from a previous index of this document
+            await asyncio.to_thread(vector_store_service.delete_chunk_ids, present - expected)
+            await asyncio.to_thread(finish_run, doc_id, embed_event.run_id, total_chunks)
 
         logger.info(
             "[StoreWorker] Stored batch %d/%d for doc %s in ChromaDB. Final batch: %s",
@@ -104,21 +107,4 @@ async def process_store_message(event_data: dict) -> None:
 
 async def run_store_worker(stop_event: Optional[asyncio.Event] = None) -> None:
     """Kafka Consumer Loop for Stage 5 (Store in ChromaDB)."""
-    consumer = create_kafka_consumer(
-        topic=TOPIC_PDF_EMBEDDED,
-        group_id=GROUP_STORE,
-    )
-    await consumer.start()
-    logger.info("StoreWorker consumer started on topic [%s]", TOPIC_PDF_EMBEDDED)
-
-    try:
-        while stop_event is None or not stop_event.is_set():
-            msg_batch = await consumer.getmany(timeout_ms=1000, max_records=5)
-            for topic_partition, messages in msg_batch.items():
-                for message in messages:
-                    await process_store_message(message.value)
-    except asyncio.CancelledError:
-        logger.info("StoreWorker cancelled.")
-    finally:
-        await consumer.stop()
-        logger.info("StoreWorker consumer stopped.")
+    await run_worker("StoreWorker", TOPIC_PDF_EMBEDDED, GROUP_STORE, process_store_message, stop_event)

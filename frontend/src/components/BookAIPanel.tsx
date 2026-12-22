@@ -75,7 +75,7 @@ type Tab = 'chat' | 'notes';
 function StatusBadge({ status }: { status: RagStatus['status'] }) {
   const cfg = {
     pending:    { icon: Loader2,       color: 'text-zinc-500',   spin: true,  label: 'Pending' },
-    processing: { icon: Loader2,       color: 'text-[#fa5d19]',  spin: true,  label: 'Indexing…' },
+    processing: { icon: Loader2,       color: 'text-brand',  spin: true,  label: 'Indexing…' },
     completed:  { icon: CheckCircle2,  color: 'text-emerald-500',spin: false, label: 'Indexed' },
     failed:     { icon: AlertCircle,   color: 'text-red-500',    spin: false, label: 'Failed' },
   }[status];
@@ -355,7 +355,7 @@ export default function BookAIPanel({ bookId, bookName, darkMode, onClose }: Boo
               <Cpu size={32} />
             </div>
             <div className="absolute -bottom-1 -right-1 rounded-full bg-[var(--color-surface)] p-0.5">
-              <Loader2 size={14} className="animate-spin text-[#fa5d19]" />
+              <Loader2 size={14} className="animate-spin text-brand" />
             </div>
           </div>
           <div>
@@ -363,7 +363,7 @@ export default function BookAIPanel({ bookId, bookName, darkMode, onClose }: Boo
             <p className="text-xs text-zinc-500 leading-relaxed">
               Parsing, chunking, and embedding the content. This may take a minute for large books.
             </p>
-            <p className="text-[10px] font-mono text-[#fa5d19] mt-3 animate-pulse">
+            <p className="text-[10px] font-mono text-brand mt-3 animate-pulse">
               {ragStatus.total_chunks ? `${ragStatus.total_chunks} chunks processed` : 'Running pipeline…'}
             </p>
           </div>
@@ -604,7 +604,7 @@ function NotesTab({
             onClick={() => onGenerateNotes('full')}
             disabled={generatingNotes}
             id="generate-full-notes-btn"
-            className="btn-secondary !h-6 !px-2 text-[10px] gap-1 border-[#fa5d19]/30 text-[#fa5d19] hover:bg-[#fa5d19]/10"
+            className="btn-secondary !h-6 !px-2 text-[10px] gap-1 border-brand/30 text-brand hover:bg-brand/10"
           >
             {generatingNotes ? <Loader2 size={10} className="animate-spin" /> : <Sparkles size={10} />}
             Full Book
@@ -622,7 +622,7 @@ function NotesTab({
 
         {!notesLoading && !hasNotes && (
           <div className="flex flex-col items-center justify-center gap-3 p-6 text-center h-full">
-            <div className="p-3 rounded-xl bg-[#fa5d19]/10 text-[#fa5d19]">
+            <div className="p-3 rounded-xl bg-brand/10 text-brand">
               <FileText size={24} />
             </div>
             <p className="text-xs font-semibold text-[var(--color-on-surface)]">No notes generated yet</p>

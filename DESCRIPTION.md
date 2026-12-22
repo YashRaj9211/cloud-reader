@@ -25,7 +25,15 @@
   - **Switchable Continuous Scroll**: Users can toggle between Single Page and Continuous Scroll with virtualization via the toolbar icon.
   - **Persistent User Preference (`cloudreader_is_continuous`)**: Toggling scroll mode automatically writes the preference to `localStorage`, persisting user view choices across sessions and document changes.
   - Continuous smooth scrolling, thumbnail navigation, responsive zoom, jumping to pages, and dark/sepia reading modes.
+  - **Find in Document** (`Ctrl/⌘+F` or the toolbar search button): a floating find bar searches the whole PDF page by page (`src/lib/pdfSearch.ts`), debounced and cancelled with an `AbortController` as the query changes. The match count grows while pages are scanned, Enter / Shift+Enter step through matches, and the first match at or after the current page is selected. Each page draws its own matches as `.pdf-search-mark` boxes measured on its text layer and scrolls the active one into view.
+  - **Contents & Links**: the sidebar has *Pages* (thumbnails) and *Contents* (the PDF outline) tabs. Outline entries and internal links on a page (shown in Navigate mode) resolve their destination with `resolveDestPage` and jump to it; external links open in a new tab.
+  - **Separate highlight colour**: highlights (freehand and from a text selection) keep their own colour (`hlColor`); the palette edits the highlight colour while the Highlight tool is active, and the pen/shape/text colour otherwise.
 - **Performance Optimizations**:
+  - **Library Home** (`components/library/LibraryHome.tsx`): the landing screen while no book is open. Drive folders appear as coloured folder cards with document sheets peeking out, on a grid-paper background, with a "Keep reading" shortcut, a **+** menu (upload, new folder) and a floating pill nav (Calendar, Library, Search, Upload, AI chat, account). An opened folder (`library/FolderView.tsx`) shows the folder name large on a wash of its colour, a shelf of covers sorted by last read, filter tabs (All, Reading, Not started, Finished) and the document list, where each document's menu indexes, moves, takes out of the folder or deletes it; the folder menu renames or deletes the folder. The reader's back button returns to that folder through the store's `closeBook()`. Optional transparent PNGs go in `frontend/public/library/`.
+  - **Code Splitting**: `App.tsx` lazy-loads `SignInScreen` and `MainDashboard`; the dashboard lazy-loads `PDFReader` (pdf.js), `MarkdownReader` (mounted the first time the Markdown or Split view is shown, then kept), `CommandPalette` (mounted for its ⌘K shortcut, loaded after first paint), and mounts `ChatDrawer` and `AnimationStudioWindow` only while open. `ChatMessageList` lazy-loads `AnimationPlayer`/`P5Renderer`, so p5 (~1.2 MB) downloads only for a message with an animation. Vite puts React and Motion in their own long-cached chunks. Startup JavaScript is ~400 kB (~130 kB gzipped), down from 2.4 MB.
+  - **Range-only PDF loading**: `getDocument` uses `disableAutoFetch` and `disableStream`, so pdf.js requests only the byte ranges of the pages being read (the backend serves the PDF with Range support) instead of downloading the whole book in the background.
+  - **Selective store subscriptions**: every component reads the Zustand store through a `useShallow` selector, so closed drawers and modals no longer re-render on unrelated store updates (page turns, sync, indexing polls).
+  - **Batched progress sync**: page turns are written to `localStorage` at once and synced to Drive after 4 s without another change (annotations after 600 ms; a save due sooner is never pushed back). Pending saves are flushed when the tab is hidden or closed (`flushPendingSaves`).
   - **Page Virtualization**: In continuous scroll mode, only the current page ±2 pages are mounted in the DOM. All other pages are represented by height-preserving spacer `div`s, preventing thousands of canvas elements from being created for large PDFs.
   - **Canvas Eviction**: When a page scrolls outside the virtualization window, its canvas backing store is cleared and its dimensions zeroed to release GPU/CPU memory immediately.
   - **Dynamic Adaptive DPI & Zoom-Aware Resolution**:
@@ -34,7 +42,8 @@
     - Intelligently tapers DPR down at higher zoom levels (e.g. 1.75x–2.0x at 200%+ zoom) where glyphs already span many CSS pixels, maintaining peak sharpness while strictly enforcing hardware canvas limits (max 4096px per dimension and 12MP memory budget).
     - Enables high-quality canvas context anti-aliasing (`imageSmoothingEnabled = true`, `imageSmoothingQuality = 'high'`).
     - Device resolution change listeners (`resolution: ...dppx`) automatically re-render canvases when dragged between displays or upon browser zoom changes.
-    - Mobile touch gestures: native two-finger pinch-to-zoom and double-tap zoom toggle between fit-to-width (100%) and reading zoom (160%).
+    - A page zoomed wider than the screen can be scrolled to both edges: pages are centred with auto margins (`mx-auto`), which become 0 when the page overflows, not with `items-center`, which would put the left part out of reach.
+    - **Zoom gestures**: Ctrl + mouse wheel, trackpad pinch and two-finger pinch zoom the PDF (30–300%) and not the browser window. The spot under the cursor or between the fingers stays in place, and the page moves along with the fingers. Pinch is off while a drawing tool (highlighter, pen, eraser, shapes) is in use. Double-tap toggles between fit-to-width (100%) and reading zoom (160%).
   - **RenderTask Management**: A module-level `Map` tracks active PDF.js `RenderTask` instances per page. Any in-flight render is cancelled before a new one starts, preventing duplicate rendering loops on zoom/scroll.
   - **React.memo**: `PDFPageItem` is wrapped in `React.memo` and all annotation callbacks are stabilised with `useCallback`, so toolbar state changes (color, tool mode) do not trigger canvas re-renders.
   - **Debounced ResizeObserver**: Container width changes only propagate (and trigger re-renders) after 150ms of resize inactivity and only if the width changed by more than 5px.
@@ -47,9 +56,10 @@
   - Text layer lifecycle mirrors canvas lifecycle: rendered when visible, cancelled and evicted when the page leaves the viewport window, re-rendered on zoom or resize.
   - The text layer runs in a **separate, independent effect** from canvas rendering — text layer updates never cause canvas re-renders.
   - The interactive overlay is set to `pointer-events: none` in **view** mode so mouse/touch events reach the text layer for native selection, and `pointer-events: auto` in all drawing/annotation modes.
+  - **Selection guard** (`guardSelection` in `lib/textSelection.ts`): while text is being selected, an empty `.endOfContent` block behind the text catches the mouse between lines and in the margins, as in pdf.js's own viewer. Without it the browser jumps to far-away text and selects most of the page. Links let the mouse through during the drag.
 - **Floating Text-Selection Action Bar (Desktop & Mobile Touch Supported)**:
   - When text is selected in view mode (via mouse drag on desktop or touch long-press & handle adjustment on mobile), a sleek dark pill action bar appears relative to the selection with three actions:
-    - **✦ Highlight**: Converts the selection bounding box to page-relative percentage coordinates and stores a `Highlight` annotation with the selected text attached.
+    - **✦ Highlight**: Stores a `Highlight` with one rectangle per selected line (`rects`), its bounding box and the selected text, all in percent of the page. A selection over several pages becomes one highlight per page.
     - **⌘ Copy**: Writes the selected text to the system clipboard (with fallback for mobile WebViews).
     - **✎ Note**: Opens a sticky-note popup pre-filled with the selected text. The popup has isolated `pointer-events: auto` and event propagation guards, supporting mouse/touch clicks (Save, Cancel, Close) and keyboard shortcuts (`Ctrl/Cmd + Enter` to save, `Esc` to cancel) in view mode.
   - **Mobile Touch Selection Tracking**:
@@ -57,14 +67,19 @@
     - Double-tap zoom on the reader container ignores taps within the text layer, ensuring double-tap word selection on mobile is never intercepted or interrupted by zoom resets.
     - Coarse pointer (`@media (pointer: coarse)`) styling ensures generous >= 36px touch targets on mobile touchscreens.
     - `onPointerDown` stopPropagation & preventDefault prevents mobile browsers from collapsing the text selection before action bar buttons fire.
-    - Dynamic positioning places the bar above the selection when space permits or below the selection when near the page top, preventing clipping by `overflow-hidden`.
+    - The bar sits above the first selected line, else below the last one, else over the selection. It follows scrolling and zooming, and stays inside the visible part of the page and clear of the tool pill. A selection over several pages shows one bar, on the page where it ended.
+    - Selections are measured by `readSelection` (`lib/textSelection.ts`) on text nodes only: the `<br>`s of the pdf.js text layer lie at the top of the page and must not count. The result is kept in percent, so scrolling before pressing Highlight does not move the highlight.
     - Highlight SVG elements in view mode set `pointerEvents: 'none'`, preventing existing highlights from blocking subsequent text selection underneath.
   - The bar dismisses automatically when the tool mode changes, when an action is executed, or whenever the selection collapses/clears via global `selectionchange`.
 - **Rich Annotation Layer**:
-  - Freehand ink & highlighter with configurable width, color, and opacity.
+  - Freehand ink & highlighter with configurable width, color, and opacity. A stroke stores the page width it was drawn at (`pageWidth`), so it covers the same text at every zoom and screen size.
   - Precision geometrical shapes (rectangles, ellipses, lines, arrows).
   - Sticky notes, text boxes, and marginal commentary.
   - Text selection highlights with attached note cards and exact text capture.
+  - **Eraser** (own button in the tool pill, geometry in `lib/eraser.ts`): works on pen and highlighter strokes, text highlights and shapes. Text boxes and notes keep their own delete buttons. The button opens a menu with two types; the choice is kept in `localStorage` (`cloudreader_eraser_mode`).
+    - **Stroke eraser**: removes everything it touches as a whole. A shape counts as touched on its outline, not inside it.
+    - **Partial eraser**: removes only the part under it. Strokes are split; a line becomes shorter lines, an arrow a line and an arrow; rectangles and circles become open outlines, saved as pen strokes; text highlights lose the touched part of each line, and their stored text follows.
+    - The page shows the result while dragging; it is saved once, on release.
   - **Robust Annotation Lifecycle & ID Integrity**: All annotations (highlights, notes, ink strokes, shapes, text boxes) are guaranteed unique cryptographic/timestamp-based IDs (`note-...`, `hl-...`, etc.) and ISO timestamps on creation. Legacy/unindexed annotations are automatically sanitized with stable fallback keys upon hydration, preventing accidental batch deletion of notes and eliminating "Invalid Date" displays.
   - **Annotation Deep-Linking & Jump-to-Note**: Clicking any annotation or note in the `AnnotationPanel` immediately smooth-scrolls continuous reading view to the target page and opens the dedicated note card.
 - **Optimized Continuous Scroll & Dynamic Virtualization**:
@@ -72,13 +87,21 @@
   - Removed container-level CSS `scroll-smooth` which fought with browser scroll momentum and caused jerky pauses.
   - Eliminated programmatic auto-scroll feedback loops: user continuous scrolling updates `currentPage` in the state and header without re-triggering programmatic scroll animations.
 - **Page Size Cache**: `PDFPageItem` reports its exact rendered dimensions to `PDFReader` via `onPageSizeChange`, populating a `pageSizeCache` ref. Virtualized spacer divs use these exact heights instead of A4 estimates, eliminating layout shifts when scrolling through previously-rendered pages.
-- **Stitch-Aligned Floating Toolbar & Clean Top Bar Aesthetic**:
-  - **Main Navigation Bar**: Glassmorphic, borderless floating header (`backdrop-blur-xl`, `CloudPDF` brand badge with flame icon, document title with page status pill, minimal sync status dot, `⌘K` semantic search icon trigger, compact segmented view mode icon switcher (`PDF`, `Markdown`, `Split`), notes icon toggle, glowing **AI Copilot** action pill with pulsing status indicator, and user profile avatar).
-  - **Reading Document Floating Toolbar**: Refactored from a rigid full-width border block into a streamlined, borderless floating pill dock (`rounded-full`, glassmorphic `backdrop-blur-xl`, `shadow-[0_4px_24px_-2px_rgba(0,0,0,0.08)]`). To maximize visual simplicity and reduce clutter:
-    - Geometric shapes (Rectangle, Circle, Line, Arrow), Text Box, and Eraser are neatly organized into a single **Shapes** dropdown menu.
-    - Color selection is housed in a compact round swatch dropdown.
-    - Preserves direct access to primary navigation, text selection, highlighting, note creation, freehand pen, and quick zoom controls while eliminating redundant wrapper borders and heavy container backgrounds.
-  - **Minimalist Document Library Sidebar**: Transformed the left sidebar from heavy dashed upload dropzones, bulky cards, large progress bars, and index badges into a clean, flat list layout. Features a quiet header with document count badge, quick upload icon trigger, compact segment tab pills (`Files`, `Folders`, `Notes`), subtle search input, plain single-line file items with elegant circular progress gauges (displaying reading percentage inside the circle alongside `read/total` page numbers), and a low-profile user profile footer.
+- **Reader chrome: one bar, one pill**:
+  - **Works without the backend**: only AI features (chat, indexing, search inside documents, text view) need it. When it does not answer, the browser uses Google Drive directly (`lib/drive.ts`, same files and same `cloud_pdf_reader_sync.json` as the backend); without Google access or internet it works with what is on the device. It returns to the backend by itself. See FLOW.md §10.
+    - `lib/connection.ts` (mode and health check), `lib/googleAccess.ts` (Google Identity Services, needs `VITE_GOOGLE_CLIENT_ID`), `lib/localStore.ts` (IndexedDB: last library, unsaved changes, PDFs), `lib/mergeProgress.ts` (three-way merge of annotations), `components/ConnectionNotice.tsx`.
+    - **Keep on this device** (reader's More menu, document menu): the PDF opens without a connection. PDFs opened through Drive are kept too, up to 12 files or 400 MB.
+  - **Installable app (PWA)**: manifest and service worker by `vite-plugin-pwa` (`vite.config.ts`), icons in `public/icons/`. The app opens without a connection. A new version is announced by `UpdateNotice` and never reloads the page by itself. "Install the app" is in the account menu.
+  - **Phones**: Back closes the topmost layer (`hooks/useBackButton.ts`), a sideways swipe turns the page in single-page view, screens respect the notch and home bar (`--safe-top` / `--safe-bottom` / `--safe-left` / `--safe-right`) and use `dvh` heights, and fields use at least 16 px so that iPhones do not zoom.
+  - **One visual language**: every screen uses the library's look (`library-paper` background, `--surface` panels, `#16150f` ink, round controls, folder colours from `PALETTE`, `primaryBtn` / `quietBtn` in `library/shared.tsx`) and plain wording. Text is at least 12 px. The Animation Studio keeps its own "Nature of Code" theme.
+  - **Sign-in** (`SignInScreen.tsx`): one Google button beside a picture of the library (`FolderArt` from `library/FolderCard.tsx`).
+  - **Intro for new users** (`library/Onboarding.tsx`): make folders, try the highlighter on a sample page, add the first PDF. Can be reopened from the account menu.
+  - **Search** (`search/CommandPalette.tsx`, Ctrl/Cmd K): "Inside documents" (semantic) and "Titles"; before anything is typed it lists what was read last.
+  - **Text view** (`MarkdownReader.tsx`): shows headings, lists and bold text of the extracted Markdown; blocks off screen are skipped with `content-visibility`.
+  - **Reading calendar**: books in the colour of their folder; on phones a dot per book with the titles listed below.
+  - **Reader bar** (`components/reader/ReaderBar.tsx`): back button with folder name and document title, Search (⌘K), **More** (Pages / Text / Both view, notes and highlights, AI index action, dark mode, Drive save state) and a black **Ask** pill for the AI chat. The reader no longer shows a document list; documents are switched through the library folders.
+  - **Tool pill** (`PDFReader.tsx`): floats at the bottom of the page like the library nav. It holds page back / page number / page forward, Select, Highlight, Note, Pen, Shapes (Rectangle, Circle, Line, Arrow, Text box) and Eraser (stroke or partial), plus a colour swatch shown only while a drawing tool is in use. Its **More** menu holds zoom, Find in document, Pages and contents, Continuous scroll and Full screen. The menus open upwards as `fixed` popovers outside the pill's transformed wrapper, so they are never clipped or misplaced.
+  - **Reading buddy** (`components/reader/PixelPet.tsx`): a small pixel pet on the pill's top edge, a frog, cat, rat or goat, picked (or switched off) under **More** → Reading buddy. It walks to the tool in use and holds a highlighter or pencil for those tools, swipes yellow at a new highlight, scribbles after a pen stroke, smiles and wiggles on hover, hops on page turns, celebrates the last page, strolls along the pill after 20 s alone and dozes off after a minute; clicking it pets it. It keeps still under reduced motion.
   - **Seamless Document Switching & Full Loading States**: When selecting or switching documents from the sidebar, the viewport immediately displays a centered document loader (`z-50`, spinning ring with `FileText` icon, document title, and live binary streaming status) rather than flashing a blank screen or empty welcome view while the binary is being downloaded and parsed.
 - **Cross-device State Sync & Last Read Page Restore**:
   - Real-time sync of reading progress, zoom settings, and annotations to Google Drive and NeonDB PostgreSQL.
@@ -158,7 +181,7 @@
     2. **In-Flight Processing (`PROCESSING`)**: Morphologically changes to display real-time Kafka stage metrics and percentage (e.g. `Parsing 45p 25%`, `Embedding 120c 45%`, `Indexing 60/120 50%`) with an animated spinner (`RefreshCw`) and micro-progress bar. Polling is active only during this state.
     3. **Indexing Complete (`INDEXED`)**: Automatically converts into the **`AI Copilot`** (AI Chat) toggle button with an emerald pulse indicator, allowing immediate conversational Q&A and scoped document queries upon completion.
     4. **Failure State (`FAILED`)**: Displays **`Index Failed • Retry`** with error tooltips and one-click retry trigger.
-- **Minimal, Uncluttered Library Sidebar with Context Menu (`DocumentSidebar.tsx`)**:
+- **Document actions menu** (formerly in `DocumentSidebar.tsx`, now on each row of `library/FolderView.tsx`; the reader no longer mounts the sidebar):
   - Keeps the document list ultra-clean and distraction-free: displays only the truncated file name, reading progress fraction, and circular progress gauge.
   - Replaced inline badges and direct delete icon with a persistent three-dot context menu (`MoreVertical`):
     - **Remove from Index** (shown only for indexed documents): Purges document vector embeddings from ChromaDB, deletes parsed markdown and storage artifacts, and resets the document's indexing state to unindexed without deleting the PDF file (`DELETE /api/books/{book_id}/index`).
@@ -166,6 +189,10 @@
     - **Delete**: Safely removes the document from Google Drive and purges sync entries.
     - Click-outside backdrop dismissal and extensible for future actions.
   - **Touch & Mobile Optimized Action Icon Visibility**: Removed hover-dependent hidden opacity (`opacity-0 group-hover:opacity-100`) from all primary action triggers across the sidebar, folder management (`FolderTree`), citation cards, annotation panels, and document viewers. Icons and action buttons remain visible by default on mobile touchscreens without requiring mouse hover states.
+
+**Current behaviour** (details in `FLOW.md` 2.1): statuses arrive with `GET /api/books`; a lost or
+outdated index shows "Restore index" and is rebuilt from cached text and embeddings. Retrieval fetches
+30 candidates and reranks them. Backend tests: `python -m unittest discover -s tests` in `backend/`.
 
 ### 6. Google Drive Hierarchical Notes Organization & Dedicated Notes Tab
 - **Exclusion from General Documents (`Files` tab)**:
@@ -181,6 +208,7 @@
   - Chat and export views display a **Saved in Google Drive: <Document Name>** badge and a direct **Open in Google Drive** deep link.
   - Provides a dedicated `POST /api/notes/save-to-drive` endpoint for on-demand synchronization or manual re-uploading from client buffers.
 - **Dedicated Sidebar Notes Tab (`DocumentSidebar.tsx`)**:
+  - Not reachable at the moment: the reader no longer mounts `DocumentSidebar`, and the library home has no entry for AI notes yet.
   - Dedicated **Notes** tab in the library sidebar (alongside **Files** and **Folders**).
   - Fetches and displays AI note groups via `GET /api/notes/drive`.
   - Accordion hierarchy per document: Document folders are clearly labelled by document name with item count badges. Expanding a folder lists all AI note PDFs generated for that document with creation dates, file sizes, direct reader preview (`selectBook`), and Google Drive deep links.
@@ -272,11 +300,10 @@ cloud-pdf-reader/
 │   ├── .env                # Base secrets and APP_ENV mode
 │   ├── .env.development    # Local development configuration overrides
 │   ├── .env.production     # Production configuration overrides
-│   ├── docker-compose.yml  # Kafka, Zookeeper, Redis, ChromaDB local services
 │   └── requirements.txt    # Backend Python dependencies
 ├── frontend/
 │   ├── src/
-│   │   ├── components/     # UI components (Reader, Sidebars, Annotations, Chat, Modals)
+│   │   ├── components/     # UI components (Reader, Sidebars, Annotations, Chat, Modals; library/ holds the folder-grid home)
 │   │   ├── hooks/          # Custom React hooks
 │   │   ├── lib/            # API client and networking utilities
 │   │   ├── services/       # Frontend service abstractions

@@ -23,7 +23,7 @@ def get_redis_client() -> redis.Redis:
     """
     global _sync_redis_client
     if _sync_redis_client is None:
-        _sync_redis_client = redis.from_url(REDIS_URL, decode_responses=True)
+        _sync_redis_client = redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=1, socket_timeout=3)
     return _sync_redis_client
 
 
@@ -33,5 +33,5 @@ def get_async_redis_client() -> aioredis.Redis:
     """
     global _async_redis_client
     if _async_redis_client is None:
-        _async_redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
+        _async_redis_client = aioredis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=1, socket_timeout=3)
     return _async_redis_client

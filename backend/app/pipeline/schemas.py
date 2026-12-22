@@ -11,6 +11,8 @@ def _current_timestamp() -> str:
 class PipelineBaseEvent(BaseModel):
     event_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     timestamp: str = Field(default_factory=_current_timestamp)
+    # Identifies the indexing run; see app.pipeline.state. Empty in events from older versions.
+    run_id: str = ""
 
 
 class PdfIndexRequestEvent(PipelineBaseEvent):
@@ -20,6 +22,7 @@ class PdfIndexRequestEvent(PipelineBaseEvent):
     user_id: str
     access_token: str
     filename: str = "Document.pdf"
+    content_md5: str = ""  # Drive's md5Checksum; a cached PDF that differs is downloaded again
 
 
 class PdfFetchedEvent(PipelineBaseEvent):

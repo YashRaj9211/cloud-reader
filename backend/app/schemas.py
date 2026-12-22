@@ -14,6 +14,13 @@ class User(BaseModel):
         return getattr(self, item)
 
 
+class HighlightRect(BaseModel):
+    x: float
+    y: float
+    width: float
+    height: float
+
+
 class Highlight(BaseModel):
     id: str
     page: int
@@ -25,6 +32,7 @@ class Highlight(BaseModel):
     text: Optional[str] = None
     note: Optional[str] = None
     createdAt: str
+    rects: Optional[List[HighlightRect]] = None  # one per line of a multi-line selection
 
 
 class StickyNote(BaseModel):
@@ -48,6 +56,7 @@ class InkStroke(BaseModel):
     points: List[InkPoint]
     color: str
     width: float
+    pageWidth: Optional[float] = None  # on-screen page width the stroke width refers to
     opacity: Optional[float] = 1.0
     isHighlight: Optional[bool] = False
     createdAt: str
@@ -103,6 +112,8 @@ class Book(BaseModel):
     currentPage: int = 1
     totalPages: int = 1
     lastReadTime: Optional[str] = None
+    directoryId: Optional[str] = None
+    contentHash: Optional[str] = None  # Drive's md5Checksum, versions the PDF URL
 
 
 class AuthStatus(BaseModel):

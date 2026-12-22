@@ -22,7 +22,7 @@ export const Badge: React.FC<BadgeProps> = ({
     default:
       'bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300 font-medium',
     primary:
-      'bg-[#fa5d19]/10 text-[#fa5d19] dark:bg-[#fa5d19]/20 dark:text-[#ff8c42] font-semibold border border-[#fa5d19]/20',
+      'bg-brand/10 text-brand dark:bg-brand/20 dark:text-brand-light font-semibold border border-brand/20',
     success:
       'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 font-medium border border-emerald-200 dark:border-emerald-800/40',
     warning:

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import List
 import json
@@ -9,7 +10,6 @@ from sqlalchemy import desc
 from app.schemas import User
 from app.controllers.books import _get_or_create_db_user
 from app.models.chat import ChatMessage, ChatSession
-from app.models.document import Document
 from app.schema.chat import (
     ChatMessageResponse,
     ChatSessionResponse,
@@ -23,6 +23,7 @@ from app.schema.chat import (
 )
 from app.schema.enums import MessageRole
 from app.agents import adk_agent
+from app.services.index_status_service import find_document
 from app.services.query_service import query_service
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,19 @@ async def list_chat_sessions_controller(
         .all()
     )
 
-    return [ChatSessionResponse.model_validate(s) for s in sessions]
+    # The list shows titles only; messages are loaded when a session is opened
+    return [
+        ChatSessionResponse(
+            id=s.id,
+            user_id=s.user_id,
+            title=s.title,
+            scope_type=s.scope_type,
+            scope_id=s.scope_id,
+            created_at=s.created_at,
+            updated_at=s.updated_at,
+        )
+        for s in sessions
+    ]
 
 
 async def get_chat_session_controller(
@@ -78,12 +91,15 @@ async def create_chat_session_controller(
     Creates a new scoped chat session.
     Validates ownership of the selected scope (Folder, Document, Chapter, or All).
     """
-    user, _ = auth_data
+    user, token = auth_data
     db_user = _get_or_create_db_user(db, user)
 
     # Validate scope existence & tenant isolation
     scope = QueryScope(type=payload.scope_type, id=payload.scope_id)
-    query_service._build_scope_filter_and_validate(scope=scope, user_id=db_user.id, db=db)
+    await asyncio.to_thread(
+        query_service._build_scope_filter_and_validate,
+        scope=scope, user_id=db_user.id, db=db, access_token=token,
+    )
 
     new_session = ChatSession(
         user_id=db_user.id,
@@ -206,7 +222,7 @@ async def send_chat_message_controller(
     # Resolve document name from scope if applicable
     document_name = None
     if session.scope_type.value == "DOCUMENT" and session.scope_id:
-        doc_obj = db.query(Document).filter(Document.id == session.scope_id).first()
+        doc_obj = find_document(db, db_user.id, session.scope_id)  # scope_id is usually a Drive id
         if doc_obj and doc_obj.filename:
             document_name = doc_obj.filename
     elif session.scope_type.value == "CHAPTER" and session.scope_id:
@@ -305,13 +321,15 @@ async def query_documents_controller(
     Scopes (ALL, DOCUMENT, CHAPTER, FOLDER) are validated against PostgreSQL
     and converted to tenant-isolated ChromaDB metadata filters.
     """
-    user, _ = auth_data
+    user, token = auth_data
     db_user = _get_or_create_db_user(db, user)
 
-    return query_service.query(
+    return await asyncio.to_thread(
+        query_service.query,
         query_text=payload.query,
         scope=payload.scope,
         user_id=db_user.id,
         db=db,
         n_results=payload.n_results or 5,
+        access_token=token,
     )

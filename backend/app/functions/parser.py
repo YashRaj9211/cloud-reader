@@ -1,28 +1,45 @@
 import logging
-from typing import Tuple
+from typing import Dict, List
 import pdf_inspector
 
 logger = logging.getLogger(__name__)
 
+OCR_BATCH_PAGES = 20
+
+
+def _ocr_pages(path_of_pdf: str, page_numbers: List[int]) -> Dict[int, str]:
+    """OCRs the given 1-indexed pages in small batches. A failed batch costs only its own pages."""
+    texts: Dict[int, str] = {}
+    for i in range(0, len(page_numbers), OCR_BATCH_PAGES):
+        batch = page_numbers[i : i + OCR_BATCH_PAGES]
+        try:
+            result = pdf_inspector.process_pdf_with_ocr(path_of_pdf, page_numbers=batch)
+            for page in result.pages:
+                text = (page.markdown or "").strip()
+                if text:
+                    texts[page.page_number] = text
+        except Exception as e:
+            logger.warning("OCR failed for pages %d-%d: %s", batch[0], batch[-1], e)
+    return texts
+
+
 def pdf_parser(path_of_pdf: str) -> str:
     """
     Parses a PDF into Markdown text with explicit page markers (<!-- PAGE: N -->).
-    Extracts text per page when available, falling back to full-document processing
-    or OCR as needed.
+    Pages without a text layer are OCR'd individually, so mixed PDFs lose nothing.
     """
     # 1. Prefer per-page extraction for page-number tracking
     try:
-        pages_res = pdf_inspector.extract_pages_markdown(path_of_pdf)
-        if pages_res and pages_res.pages:
-            page_blocks = []
-            for p in pages_res.pages:
-                text = (getattr(p, "markdown", "") or "").strip()
-                if text:
-                    page_blocks.append(f"<!-- PAGE: {p.page + 1} -->\n\n{text}")
-            if page_blocks:
-                return "\n\n".join(page_blocks)
+        pages = pdf_inspector.extract_pages_markdown(path_of_pdf).pages
+        texts = {p.page + 1: (p.markdown or "").strip() for p in pages}
+        without_text = [number for number, text in texts.items() if not text]
+        if without_text:
+            texts.update(_ocr_pages(path_of_pdf, without_text))
+        blocks = [f"<!-- PAGE: {n} -->\n\n{texts[n]}" for n in sorted(texts) if texts[n]]
+        if blocks:
+            return "\n\n".join(blocks)
     except Exception as e:
-        logger.debug("extract_pages_markdown fallback: %s", e)
+        logger.warning("Per-page extraction failed, falling back to whole-document parsing: %s", e)
 
     # 2. Fallback to full document process_pdf
     try:
@@ -60,6 +77,6 @@ def get_pdf_page_count(path_of_pdf: str) -> int:
     """Returns the total number of pages in a PDF file."""
     try:
         cls = pdf_inspector.classify_pdf(path_of_pdf)
-        return max(getattr(cls, "pages", 1), 1)
+        return max(cls.page_count, 1)
     except Exception:
         return 1

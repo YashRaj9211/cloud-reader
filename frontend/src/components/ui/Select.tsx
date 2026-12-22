@@ -23,7 +23,7 @@ export const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
         <div className="relative">
           <select
             ref={ref}
-            className={`w-full appearance-none bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 text-stone-900 dark:text-stone-100 rounded-lg text-sm px-3.5 py-2 pr-8 transition-all focus:outline-none focus:border-[#fa5d19] focus:ring-2 focus:ring-[#fa5d19]/20 disabled:opacity-50 ${
+            className={`w-full appearance-none bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 text-stone-900 dark:text-stone-100 rounded-lg text-sm px-3.5 py-2 pr-8 transition-all focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/20 disabled:opacity-50 ${
               error ? 'border-red-500' : ''
             } ${className}`}
             {...props}

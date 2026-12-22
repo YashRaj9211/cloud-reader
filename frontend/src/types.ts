@@ -16,7 +16,18 @@ export interface Book {
   totalPages: number;
   lastReadTime?: string;
   directoryId?: string | null;
-  status?: DocumentStatus;
+  /** Drive's md5Checksum; versions the PDF URL so the browser may cache it */
+  contentHash?: string | null;
+}
+
+/** Where and how the reader loads a PDF. A new object means: load again. */
+export interface PdfSource {
+  url: string;
+  httpHeaders: Record<string, string>;
+  /** Finds out where the file is once the reader needs it; replaces `url` and `httpHeaders` */
+  open?: (onProgress: (share: number) => void) => Promise<{ url: string; httpHeaders: Record<string, string> }>;
+  /** Set by `open`: whether pages are still being fetched from the backend */
+  isRemote?: boolean;
 }
 
 export interface Highlight {
@@ -53,7 +64,8 @@ export interface InkStroke {
   page: number;
   points: InkPoint[];
   color: string;
-  width: number;       // stroke width in px (visual, at zoom=1)
+  width: number;       // stroke width in px, on a page `pageWidth` px wide
+  pageWidth?: number;  // missing on older strokes, whose width applies at zoom=1
   opacity?: number;    // 0–1 (default 1.0; highlighter uses ~0.35)
   isHighlight?: boolean; // true → rendered as a thick translucent highlighter stroke
   createdAt: string;
@@ -98,6 +110,16 @@ export interface BookProgress {
 
 export interface SyncData {
   books: Record<string, BookProgress>;
+}
+
+/** GET /api/books: everything the dashboard needs on load */
+export interface LibraryResponse {
+  books: Book[];
+  syncData: SyncData;
+  syncFileId?: string | null;
+  folders: FolderResponse[];
+  /** One entry per book id; null when the database was unreachable */
+  indexStatuses: Record<string, DocumentProcessingResponse> | null;
 }
 
 // ── Global Notes ─────────────────────────────────────────────────────────────

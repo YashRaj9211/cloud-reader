@@ -11,6 +11,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { useAppStore } from '../../store';
+import { useShallow } from 'zustand/react/shallow';
 import { FolderResponse } from '../../types';
 import { Button } from '../ui/Button';
 
@@ -26,7 +27,9 @@ export const FolderTree: React.FC<FolderTreeProps> = ({ onSelectFolder }) => {
     createFolder,
     renameFolder,
     deleteFolder,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({ folders: s.folders, activeFolderId: s.activeFolderId, setActiveFolderId: s.setActiveFolderId, createFolder: s.createFolder, renameFolder: s.renameFolder, deleteFolder: s.deleteFolder })),
+  );
 
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [newFolderName, setNewFolderName] = useState('');
@@ -56,7 +59,7 @@ export const FolderTree: React.FC<FolderTreeProps> = ({ onSelectFolder }) => {
         <span>Directories</span>
         <button
           onClick={() => setShowCreateInput(!showCreateInput)}
-          className="text-stone-400 hover:text-[#fa5d19] p-1 rounded transition-colors"
+          className="text-stone-400 hover:text-brand p-1 rounded transition-colors"
           title="New Folder"
         >
           <FolderPlus className="w-3.5 h-3.5" />
@@ -70,7 +73,7 @@ export const FolderTree: React.FC<FolderTreeProps> = ({ onSelectFolder }) => {
             value={newFolderName}
             onChange={(e) => setNewFolderName(e.target.value)}
             placeholder="Folder name..."
-            className="flex-1 text-xs px-2.5 py-1.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 focus:outline-none focus:border-[#fa5d19]"
+            className="flex-1 text-xs px-2.5 py-1.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 focus:outline-none focus:border-brand"
             autoFocus
           />
           <Button size="xs" type="submit">
@@ -95,7 +98,7 @@ export const FolderTree: React.FC<FolderTreeProps> = ({ onSelectFolder }) => {
         }}
         className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
           activeFolderId === null
-            ? 'bg-[#fa5d19]/10 text-[#fa5d19] font-semibold'
+            ? 'bg-brand/10 text-brand font-semibold'
             : 'text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800'
         }`}
       >
@@ -119,7 +122,7 @@ export const FolderTree: React.FC<FolderTreeProps> = ({ onSelectFolder }) => {
               }}
               className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
                 isSelected
-                  ? 'bg-[#fa5d19]/10 text-[#fa5d19] font-semibold'
+                  ? 'bg-brand/10 text-brand font-semibold'
                   : 'text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800'
               }`}
             >
@@ -142,7 +145,7 @@ export const FolderTree: React.FC<FolderTreeProps> = ({ onSelectFolder }) => {
                       }
                       setEditingFolderId(null);
                     }}
-                    className="text-xs px-1.5 py-0.5 border border-[#fa5d19] rounded bg-white dark:bg-stone-950"
+                    className="text-xs px-1.5 py-0.5 border border-brand rounded bg-white dark:bg-stone-950"
                     autoFocus
                   />
                 ) : (

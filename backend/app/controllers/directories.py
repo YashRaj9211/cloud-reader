@@ -1,23 +1,10 @@
-from datetime import datetime, timezone
+import asyncio
 from typing import Optional, List
-from fastapi import HTTPException, status
-from app.schemas import Book, BookProgress, User
+from app.schemas import Book, User
 from app.schema.folder import FolderCreate, FolderUpdate, FolderResponse, FolderDetailResponse
-from app.services.google_drive_service import google_drive_service, GoogleDriveAuthError
-from app.controllers.books import empty_progress
-
-
-def _handle_dir_error(e: Exception, fallback: str) -> HTTPException:
-    err_str = str(e)
-    if isinstance(e, GoogleDriveAuthError) or any(k in err_str for k in ("401", "UNAUTHENTICATED", "Invalid Credentials")):
-        return HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Google session expired. Please sign in again."
-        )
-    return HTTPException(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=f"{fallback}: {err_str}"
-    )
+from app.services.google_drive_service import google_drive_service
+from app.services.library_service import build_books, build_folders
+from app.controllers.books import handle_controller_error
 
 
 async def list_directories_controller(
@@ -29,42 +16,13 @@ async def list_directories_controller(
     """
     _, token = auth_data
     try:
-        raw_folders = await google_drive_service.list_folders(token, parent_id=parent_id)
-        # Fetch all PDF files to calculate book counts per directory
-        all_pdfs = await google_drive_service.list_pdf_files(token)
-        notes_folder_ids = await google_drive_service.get_notes_folder_ids(token)
-
-        folder_counts = {}
-        for pdf in all_pdfs:
-            parents = pdf.get("parents", [])
-            # Skip note PDFs
-            if any(p in notes_folder_ids for p in parents):
-                continue
-            for p in parents:
-                folder_counts[p] = folder_counts.get(p, 0) + 1
-
-        results: List[FolderResponse] = []
-        for rf in raw_folders:
-            folder_id = rf.get("id")
-            # Do not list the AI notes folders as regular user folders
-            if folder_id in notes_folder_ids:
-                continue
-
-            parents = rf.get("parents", [])
-            parent_folder_id = parents[0] if parents else None
-            results.append(
-                FolderResponse(
-                    id=folder_id,
-                    name=rf.get("name", "Untitled Folder"),
-                    parent_folder_id=parent_folder_id,
-                    created_time=rf.get("createdTime"),
-                    modified_time=rf.get("modifiedTime"),
-                    book_count=folder_counts.get(folder_id, 0),
-                )
-            )
-        return results
+        folders, pdfs = await asyncio.gather(
+            google_drive_service.list_folders(token),
+            google_drive_service.list_pdf_files(token),
+        )
+        return build_folders(folders, pdfs, parent_id)
     except Exception as e:
-        raise _handle_dir_error(e, "Failed to list directories")
+        raise handle_controller_error(e, "Failed to list directories")
 
 
 async def get_directory_controller(
@@ -76,10 +34,12 @@ async def get_directory_controller(
     """
     _, token = auth_data
     try:
-        folder_info = await google_drive_service.get_folder(token, directory_id)
-        subfolders_raw = await google_drive_service.list_folders(token, parent_id=directory_id)
-        books_raw = await google_drive_service.list_pdf_files(token, folder_id=directory_id)
-        _, sync_data = await google_drive_service.find_or_create_sync_file(token)
+        folder_info, subfolders_raw, books_raw, (_, sync_data) = await asyncio.gather(
+            google_drive_service.get_folder(token, directory_id),
+            google_drive_service.list_folders(token, parent_id=directory_id),
+            google_drive_service.list_pdf_files(token, folder_id=directory_id),
+            google_drive_service.find_or_create_sync_file(token),
+        )
 
         # Parse subdirectories
         subdirectories: List[FolderResponse] = []
@@ -94,23 +54,7 @@ async def get_directory_controller(
                 )
             )
 
-        # Parse books in this directory
-        books: List[Book] = []
-        for df in books_raw:
-            file_id = df.get("id")
-            stats = sync_data.books.get(file_id) or empty_progress()
-            size_val = int(df["size"]) if df.get("size") else None
-            books.append(
-                Book(
-                    id=file_id,
-                    name=df.get("name", "Untitled.pdf"),
-                    size=size_val,
-                    createdTime=df.get("createdTime"),
-                    currentPage=stats.currentPage,
-                    totalPages=stats.totalPages,
-                    lastReadTime=stats.lastReadTime,
-                )
-            )
+        books = build_books(books_raw, sync_data, {directory_id})
 
         parents = folder_info.get("parents", [])
         parent_folder_id = parents[0] if parents else None
@@ -125,7 +69,7 @@ async def get_directory_controller(
             books=books,
         )
     except Exception as e:
-        raise _handle_dir_error(e, "Failed to fetch directory details")
+        raise handle_controller_error(e, "Failed to fetch directory details")
 
 
 async def get_directory_books_controller(
@@ -137,28 +81,13 @@ async def get_directory_books_controller(
     """
     _, token = auth_data
     try:
-        books_raw = await google_drive_service.list_pdf_files(token, folder_id=directory_id)
-        _, sync_data = await google_drive_service.find_or_create_sync_file(token)
-
-        books: List[Book] = []
-        for df in books_raw:
-            file_id = df.get("id")
-            stats = sync_data.books.get(file_id) or empty_progress()
-            size_val = int(df["size"]) if df.get("size") else None
-            books.append(
-                Book(
-                    id=file_id,
-                    name=df.get("name", "Untitled.pdf"),
-                    size=size_val,
-                    createdTime=df.get("createdTime"),
-                    currentPage=stats.currentPage,
-                    totalPages=stats.totalPages,
-                    lastReadTime=stats.lastReadTime,
-                )
-            )
-        return books
+        books_raw, (_, sync_data) = await asyncio.gather(
+            google_drive_service.list_pdf_files(token, folder_id=directory_id),
+            google_drive_service.find_or_create_sync_file(token),
+        )
+        return build_books(books_raw, sync_data, {directory_id})
     except Exception as e:
-        raise _handle_dir_error(e, "Failed to fetch books in directory")
+        raise handle_controller_error(e, "Failed to fetch books in directory")
 
 
 async def create_directory_controller(
@@ -187,7 +116,7 @@ async def create_directory_controller(
             book_count=0,
         )
     except Exception as e:
-        raise _handle_dir_error(e, "Failed to create directory")
+        raise handle_controller_error(e, "Failed to create directory")
 
 
 async def update_directory_controller(
@@ -217,7 +146,7 @@ async def update_directory_controller(
             modified_time=updated.get("modifiedTime"),
         )
     except Exception as e:
-        raise _handle_dir_error(e, "Failed to update directory")
+        raise handle_controller_error(e, "Failed to update directory")
 
 
 async def delete_directory_controller(
@@ -232,7 +161,7 @@ async def delete_directory_controller(
         await google_drive_service.delete_folder(token, directory_id)
         return {"message": "Directory deleted successfully", "id": directory_id}
     except Exception as e:
-        raise _handle_dir_error(e, "Failed to delete directory")
+        raise handle_controller_error(e, "Failed to delete directory")
 
 
 async def add_book_to_directory_controller(
@@ -257,7 +186,7 @@ async def add_book_to_directory_controller(
             "file": result,
         }
     except Exception as e:
-        raise _handle_dir_error(e, "Failed to move book to directory")
+        raise handle_controller_error(e, "Failed to move book to directory")
 
 
 async def remove_book_from_directory_controller(
@@ -282,4 +211,4 @@ async def remove_book_from_directory_controller(
             "file": result,
         }
     except Exception as e:
-        raise _handle_dir_error(e, "Failed to remove book from directory")
+        raise handle_controller_error(e, "Failed to remove book from directory")

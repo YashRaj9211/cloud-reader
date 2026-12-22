@@ -4,10 +4,12 @@ Chat Agent Tools
 Includes scoped document context retrieval from ChromaDB and memory lookup.
 """
 
+import asyncio
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 from google.adk.tools import ToolContext
 
+from app.config import RAG_RERANK_TOP_N
 from app.configs.db.config import SessionLocal
 from app.models.chapter import Chapter
 from app.models.document import Document
@@ -19,7 +21,7 @@ from app.services.query_service import query_service
 logger = logging.getLogger(__name__)
 
 
-def retrieve_document_context(query: str, tool_context: ToolContext) -> dict:
+async def retrieve_document_context(query: str, tool_context: ToolContext) -> dict:
     """Searches indexed document chunks for relevant information matching the query.
 
     Args:
@@ -28,12 +30,33 @@ def retrieve_document_context(query: str, tool_context: ToolContext) -> dict:
     Returns:
         dict containing status, count, and results with document text, page numbers, chapter, and document IDs.
     """
-    user_id = tool_context.state.get("user_id", "")
-    scope_type_str = tool_context.state.get("scope_type", "ALL")
-    scope_id = tool_context.state.get("scope_id")
+    response, sources = await asyncio.to_thread(
+        _retrieve,
+        query=query,
+        user_id=tool_context.state.get("user_id", ""),
+        scope_type_str=tool_context.state.get("scope_type", "ALL"),
+        scope_id=tool_context.state.get("scope_id"),
+        access_token=tool_context.state.get("access_token") or None,
+        session_id=getattr(tool_context.session, "id", None) if hasattr(tool_context, "session") else None,
+    )
+    if sources:
+        # An agent may search several times per turn; keep the citations of every search
+        seen = {(s["document_id"], s["chunk_index"]) for s in tool_context.state.get("last_sources") or []}
+        tool_context.state["last_sources"] = (tool_context.state.get("last_sources") or []) + [
+            s for s in sources if (s["document_id"], s["chunk_index"]) not in seen
+        ]
+    return response
 
-    session_id = getattr(tool_context.session, "id", None) if hasattr(tool_context, "session") else None
 
+def _retrieve(
+    query: str,
+    user_id: str,
+    scope_type_str: str,
+    scope_id: Optional[str],
+    access_token: Optional[str],
+    session_id: Optional[str],
+) -> Tuple[dict, List[Dict[str, Any]]]:
+    """Blocking part of the search. Returns the tool response and the citations."""
     with SessionLocal() as db:
         if not user_id and session_id:
             # Fallback to DB if ADK state dropped the user_id due to deep copy semantics
@@ -44,7 +67,7 @@ def retrieve_document_context(query: str, tool_context: ToolContext) -> dict:
                 scope_id = chat_session.scope_id
 
         if not user_id:
-            return {"status": "error", "message": "user_id is missing and could not be resolved", "results": []}
+            return {"status": "error", "message": "user_id is missing and could not be resolved", "results": []}, []
 
         try:
             scope_type = ScopeType(scope_type_str)
@@ -59,19 +82,19 @@ def retrieve_document_context(query: str, tool_context: ToolContext) -> dict:
                 scope=scope,
                 user_id=user_id,
                 db=db,
-                n_results=5,
+                n_results=RAG_RERANK_TOP_N,
+                access_token=access_token,
             )
         except Exception as e:
             logger.warning("Vector store query failed: %s", e)
-            return {"status": "error", "message": str(e), "results": []}
+            return {"status": "error", "message": str(getattr(e, "detail", e)), "results": []}, []
 
         if not query_response.results:
-            tool_context.state["last_sources"] = []
             return {
                 "status": "empty",
                 "message": "No relevant document passages found for the given query in the active scope.",
                 "results": [],
-            }
+            }, []
 
         # Cache document names and chapter titles to avoid redundant DB queries
         doc_cache: Dict[str, str] = {}
@@ -107,9 +130,6 @@ def retrieve_document_context(query: str, tool_context: ToolContext) -> dict:
                 "relevance_score": relevance,
             })
 
-        # Save structured citations into tool_context.state for the API response
-        tool_context.state["last_sources"] = formatted_sources
-
         return {
             "status": "success",
             "query": query,
@@ -123,7 +143,7 @@ def retrieve_document_context(query: str, tool_context: ToolContext) -> dict:
                 }
                 for s in formatted_sources
             ],
-        }
+        }, formatted_sources
 
 
 async def search_conversation_memory(query: str, tool_context: ToolContext) -> dict:

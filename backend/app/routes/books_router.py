@@ -1,8 +1,9 @@
-from typing import Dict
-from fastapi import APIRouter, Depends, UploadFile, File, Response
+from typing import Dict, Optional
+from fastapi import APIRouter, Depends, UploadFile, File
 from sqlalchemy.orm import Session
 from app.configs.db.config import get_db
-from app.schemas import Book, BookProgress, LibraryResponse, User
+from app.schema.library import LibraryBootstrapResponse
+from app.schemas import Book, BookProgress, User
 from app.schema.document_processing import DocumentProcessingResponse
 from app.services.session import get_current_user_and_token
 from app.controllers.books import (
@@ -21,11 +22,14 @@ from app.controllers.books import (
 books_router = APIRouter(prefix="/books", tags=["books"])
 
 
-@books_router.get("", response_model=LibraryResponse)
+@books_router.get("", response_model=LibraryBootstrapResponse)
 async def list_books(
     auth_data: tuple[User, str] = Depends(get_current_user_and_token)
 ):
-    """Lists all PDF books in user's Google Drive with sync metadata"""
+    """
+    Everything the dashboard needs on load: books, reading progress and annotations,
+    folders, and one index status per book.
+    """
     return await list_books_controller(auth_data=auth_data)
 
 
@@ -44,29 +48,32 @@ async def get_all_books_index_status(
 @books_router.get("/{book_id}/content")
 async def get_book_content(
     book_id: str,
+    v: Optional[str] = None,
     auth_data: tuple[User, str] = Depends(get_current_user_and_token),
     db: Session = Depends(get_db),
 ):
-    """Downloads and streams the PDF file content from Google Drive or local cache"""
-    return await get_book_content_controller(book_id=book_id, auth_data=auth_data, db=db)
+    """Serves the PDF with Range support. Pass the book's contentHash as `v` to allow browser caching."""
+    return await get_book_content_controller(book_id=book_id, auth_data=auth_data, db=db, version=v)
 
 
 @books_router.post("/upload", response_model=Book)
 async def upload_book(
     file: UploadFile = File(...),
-    auth_data: tuple[User, str] = Depends(get_current_user_and_token)
+    auth_data: tuple[User, str] = Depends(get_current_user_and_token),
+    db: Session = Depends(get_db),
 ):
     """Uploads a new PDF file to user's Google Drive and initializes reading progress"""
-    return await upload_book_controller(file=file, auth_data=auth_data)
+    return await upload_book_controller(file=file, auth_data=auth_data, db=db)
 
 
 @books_router.delete("/{book_id}")
 async def delete_book(
     book_id: str,
-    auth_data: tuple[User, str] = Depends(get_current_user_and_token)
+    auth_data: tuple[User, str] = Depends(get_current_user_and_token),
+    db: Session = Depends(get_db),
 ):
     """Deletes a PDF file from Google Drive and purges its sync entry"""
-    return await delete_book_controller(book_id=book_id, auth_data=auth_data)
+    return await delete_book_controller(book_id=book_id, auth_data=auth_data, db=db)
 
 
 @books_router.patch("/{book_id}/progress", response_model=BookProgress)
@@ -82,6 +89,7 @@ async def update_book_progress(
 @books_router.post("/{book_id}/index")
 async def index_book(
     book_id: str,
+    force: bool = False,
     auth_data: tuple[User, str] = Depends(get_current_user_and_token),
     db: Session = Depends(get_db),
 ):
@@ -89,8 +97,9 @@ async def index_book(
     Triggers asynchronous Kafka indexing pipeline for a PDF document.
     Dispatches event through 5 decoupled stages:
     Fetch -> Parse -> Chunk -> Embed -> ChromaDB store.
+    Skips (returns already_indexed / already_processing) unless force=true.
     """
-    return await index_book_controller(book_id=book_id, auth_data=auth_data, db=db)
+    return await index_book_controller(book_id=book_id, auth_data=auth_data, db=db, force=force)
 
 
 @books_router.get("/{book_id}/index-status", response_model=DocumentProcessingResponse)
@@ -124,7 +133,7 @@ async def unindex_book(
     db: Session = Depends(get_db),
 ):
     """
-    Removes a document from vector search index (ChromaDB) and purges parsed artifacts.
+    Removes a document from the vector search index (ChromaDB). Cached files are kept.
     Resets the document status back to unindexed.
     """
     return await unindex_book_controller(book_id=book_id, auth_data=auth_data, db=db)

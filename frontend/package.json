@@ -19,9 +19,8 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "firebase": "^12.13.0",
-    "framer-motion": "^13.1.1",
     "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
+    "motion": "^12.43.0",
     "p5": "^2.3.2",
     "pdfjs-dist": "^5.7.284",
     "react": "^19.0.1",
@@ -41,6 +40,7 @@
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
-    "vite": "^6.2.3"
+    "vite": "^6.2.3",
+    "vite-plugin-pwa": "^2.0.0"
   }
 }

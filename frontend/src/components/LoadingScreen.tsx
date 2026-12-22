@@ -1,18 +1,22 @@
-import { Flame } from 'lucide-react';
-
-interface LoadingScreenProps {}
-
-export default function LoadingScreen({}: LoadingScreenProps) {
+/** Shown while the session is checked: a folder with a page rising out of it */
+export default function LoadingScreen() {
   return (
-    <div className="min-h-screen w-screen flex flex-col items-center justify-center gap-4 bg-[#f9f9f9] dark:bg-[#0d0d0d] text-stone-900 dark:text-stone-100">
-      <div className="flex items-center gap-3 mb-2 animate-pulse">
-        <div className="p-2.5 rounded-xl bg-[#fa5d19]/10 text-[#fa5d19]">
-          <Flame size={28} />
-        </div>
-        <h1 className="text-2xl font-bold tracking-tight text-stone-900 dark:text-stone-100">Cloud PDF</h1>
+    <div className="library-paper min-h-dvh w-full flex flex-col items-center justify-center gap-7 text-[var(--text)]" role="status">
+      <div
+        className="relative w-[104px] h-[88px]"
+        style={{ '--folder': '#FFD21F', '--folder-ink': '#1b1a17' } as React.CSSProperties}
+        aria-hidden
+      >
+        <span className="folder-back absolute inset-x-0 bottom-0 top-[14%] rounded-[14px]" />
+        <span className="folder-back absolute left-0 top-[6%] h-[14%] w-[42%] rounded-t-[10px]" />
+        <span className="loading-page absolute left-[24%] top-[4%] w-[52%] h-[70%] rounded-[5px] bg-white shadow-[0_2px_8px_rgba(0,0,0,.18)] p-[9%]">
+          <span className="block h-[3px] rounded bg-black/20" />
+          <span className="block h-[3px] rounded bg-black/20 mt-[14%] w-4/5" />
+          <span className="block h-[3px] rounded bg-black/20 mt-[14%] w-3/5" />
+        </span>
+        <span className="absolute inset-x-0 bottom-0 h-[56%] rounded-[14px] bg-[var(--folder)] shadow-[inset_0_1px_0_rgba(255,255,255,.4),0_14px_24px_-14px_rgba(0,0,0,.45)]" />
       </div>
-      <div className="animate-spin rounded-full h-8 w-8 border-[3px] border-[#fa5d19] border-t-transparent" />
-      <p className="text-xs font-mono text-stone-500 animate-pulse">Synchronizing workspace…</p>
+      <p className="text-[16px] text-[var(--text-muted)]">Opening your library</p>
     </div>
   );
 }
