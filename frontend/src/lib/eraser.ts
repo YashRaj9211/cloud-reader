@@ -105,6 +105,18 @@ function cutLine(line: Point[], sweep: Sweep, radius: number): Point[][] | null 
   return pieces.filter((p) => p.length > 1 && length(p) > 1.5);
 }
 
+/** Where a line or arrow starts and ends, in pixels */
+export function shapeEnds(shape: ShapeAnnotation, w: number, h: number): [Point, Point] {
+  const x = (shape.x / 100) * w;
+  const y = (shape.y / 100) * h;
+  const sw = (shape.width / 100) * w;
+  const sh = (shape.height / 100) * h;
+  if (shape.kind === 'arrow' && !shape.directed) {
+    return [{ x, y: y + sh / 2 }, { x: x + sw, y: y + sh / 2 }];
+  }
+  return [{ x, y }, { x: x + sw, y: y + sh }];
+}
+
 /** The lines a shape is drawn with; the same geometry as renderSvgShape in PDFPageItem */
 function outline(shape: ShapeAnnotation, w: number, h: number): Point[][] {
   const x = (shape.x / 100) * w;
@@ -123,15 +135,22 @@ function outline(shape: ShapeAnnotation, w: number, h: number): Point[][] {
       return [[...points, points[0]]];
     }
     case 'line':
-      return [[{ x, y }, { x: x + sw, y: y + sh }]];
+      return [shapeEnds(shape, w, h)];
     case 'arrow': {
       // The head is 8 × 6 stroke widths and reaches 2 beyond the end of the line
       const u = shape.strokeWidth;
-      const mid = y + sh / 2;
-      const [tip, base] = [x + sw + 2 * u, x + sw - 6 * u];
+      const [start, end] = shapeEnds(shape, w, h);
+      const length = Math.hypot(end.x - start.x, end.y - start.y) || 1;
+      const [dx, dy] = [(end.x - start.x) / length, (end.y - start.y) / length];
+      /** A spot `along` the arrow from its end, and `aside` of it */
+      const at = (along: number, aside: number): Point => ({
+        x: end.x + along * dx - aside * dy,
+        y: end.y + along * dy + aside * dx,
+      });
+      const tip = at(2 * u, 0);
       return [
-        [{ x, y: mid }, { x: tip, y: mid }],
-        [{ x: base, y: mid - 3 * u }, { x: tip, y: mid }, { x: base, y: mid + 3 * u }, { x: base, y: mid - 3 * u }],
+        [start, tip],
+        [at(-6 * u, -3 * u), tip, at(-6 * u, 3 * u), at(-6 * u, -3 * u)],
       ];
     }
   }
@@ -150,26 +169,26 @@ function cutShape(shape: ShapeAnnotation, sweep: Sweep): { shapes: ShapeAnnotati
     const head = shape.kind === 'arrow' ? Math.max(0, 1 - (8 * shape.strokeWidth) / length) : 1;
     const headTouched = shape.kind === 'arrow' && isTouched(lines[1], sweep, radius);
     const [start, end] = touchedPart(a, b, sweep, radius) ?? [head, 1];
-    const line = (t0: number, t1: number): ShapeAnnotation => {
-      const [p, q] = [lerp(a, b, t0), lerp(a, b, t1)];
-      return {
-        ...shape,
-        id: newId('shape'),
-        kind: 'line',
-        x: (p.x / w) * 100,
-        y: (p.y / h) * 100,
-        width: ((q.x - p.x) / w) * 100,
-        height: ((q.y - p.y) / h) * 100,
-      };
-    };
+    const between = (p: Point, q: Point): ShapeAnnotation => ({
+      ...shape,
+      id: newId('shape'),
+      x: (p.x / w) * 100,
+      y: (p.y / h) * 100,
+      width: ((q.x - p.x) / w) * 100,
+      height: ((q.y - p.y) / h) * 100,
+    });
+    const line = (t0: number, t1: number): ShapeAnnotation => ({
+      ...between(lerp(a, b, t0), lerp(a, b, t1)),
+      kind: 'line',
+    });
     const shapes: ShapeAnnotation[] = [];
     const before = Math.min(start, headTouched ? head : 1);
     if (before * length > 1.5) shapes.push(line(0, before));
     if (shape.kind === 'line') {
       if ((1 - end) * length > 1.5) shapes.push(line(end, 1));
     } else if (!headTouched && end <= head) {
-      const cut = ((end * length) / w) * 100;
-      shapes.push({ ...shape, id: newId('shape'), x: shape.x + cut, width: shape.width - cut });
+      // `b` is the tip of the head, a little beyond the end of the arrow
+      shapes.push({ ...between(lerp(a, b, end), shapeEnds(shape, w, h)[1]), directed: true });
     }
     return { shapes, inkStrokes: [] };
   }
