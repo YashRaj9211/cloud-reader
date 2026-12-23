@@ -11,7 +11,7 @@ import {
 import { Trash2, X, MessageSquare, Copy } from 'lucide-react';
 import { SearchHit, getPageText, matchRects } from '../lib/pdfSearch';
 import { PageSelection, copyText, guardSelection, mergeLineRects, readSelection, textInRects } from '../lib/textSelection';
-import { ERASER_RADIUS, Erasable, EraserMode, erase } from '../lib/eraser';
+import { ERASER_RADIUS, Erasable, EraserMode, erase, shapeEnds } from '../lib/eraser';
 
 export type ToolMode = 'view' | 'highlight' | 'note' | 'ink' | 'eraser' | 'shape' | 'textbox';
 
@@ -95,6 +95,11 @@ interface PageLink {
 export interface PageBase {
   w: number;
   h: number;
+}
+
+interface ShapeDrag {
+  from: { x: number; y: number };
+  to: { x: number; y: number };
 }
 
 /** On-screen size of a page: fitted to the container width, times the zoom. */
@@ -330,8 +335,9 @@ function PDFPageItemInner({
 
   // Drawing state
   const [isDrawing, setIsDrawing] = useState(false);
-  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
-  const [dragRect, setDragRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  /** The shape being drawn, in pixels; the ref is up to date before the next render */
+  const dragRef = useRef<ShapeDrag | null>(null);
+  const [drag, setDrag] = useState<ShapeDrag | null>(null);
 
   // Ink state
   const [inkDrawing, setInkDrawing] = useState(false);
@@ -932,44 +938,59 @@ function PDFPageItemInner({
   };
 
   // ── Shapes ────────────────────────────────────────────────────────────────
+  const isLineShape = activeShape === 'line' || activeShape === 'arrow';
+
+  /** Lines and arrows keep the direction they are drawn in; the others are boxes */
+  const shapeFromDrag = ({ from, to }: ShapeDrag, w: number, h: number): ShapeAnnotation => {
+    const start = isLineShape ? from : { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y) };
+    const size = isLineShape
+      ? { w: to.x - from.x, h: to.y - from.y }
+      : { w: Math.abs(to.x - from.x), h: Math.abs(to.y - from.y) };
+    return {
+      id: '__preview__',
+      page: pageNum,
+      kind: activeShape,
+      x: (start.x / w) * 100,
+      y: (start.y / h) * 100,
+      width: (size.w / w) * 100,
+      height: (size.h / h) * 100,
+      ...(activeShape === 'arrow' && { directed: true }),
+      color: annotColor,
+      strokeWidth: 2,
+      createdAt: '',
+    };
+  };
+
+  const updateDrag = (next: ShapeDrag | null) => {
+    dragRef.current = next;
+    setDrag(next);
+  };
+
   const onShapeDown = (e: PointerLike) => {
-    const { x, y } = getRelPos(e);
+    const at = getRelPos(e);
     setIsDrawing(true);
-    setDragStart({ x, y });
-    setDragRect({ x, y, w: 0, h: 0 });
+    updateDrag({ from: at, to: at });
   };
 
   const onShapeMove = (e: PointerLike) => {
-    if (!isDrawing || !dragStart) return;
-    const { x, y } = getRelPos(e);
-    setDragRect({
-      x: Math.min(dragStart.x, x),
-      y: Math.min(dragStart.y, y),
-      w: Math.abs(x - dragStart.x),
-      h: Math.abs(y - dragStart.y),
-    });
+    if (dragRef.current) updateDrag({ from: dragRef.current.from, to: getRelPos(e) });
   };
 
   const onShapeUp = () => {
-    if (!isDrawing || !dragRect || !overlayRef.current) return;
+    const drawn = dragRef.current;
+    if (!drawn || !overlayRef.current) return;
     setIsDrawing(false);
+    updateDrag(null);
+    const dx = Math.abs(drawn.to.x - drawn.from.x);
+    const dy = Math.abs(drawn.to.y - drawn.from.y);
+    // Skip accidental taps. A level or upright line has no height or width, so its length counts
+    if (isLineShape ? Math.hypot(dx, dy) <= 5 : dx <= 5 || dy <= 5) return;
     const rect = overlayRef.current.getBoundingClientRect();
-    if (dragRect.w > 5 && dragRect.h > 5) {
-      onAddShape({
-        id: `shape-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-        page: pageNum,
-        kind: activeShape,
-        x: (dragRect.x / rect.width) * 100,
-        y: (dragRect.y / rect.height) * 100,
-        width: (dragRect.w / rect.width) * 100,
-        height: (dragRect.h / rect.height) * 100,
-        color: annotColor,
-        strokeWidth: 2,
-        createdAt: new Date().toISOString(),
-      } as any);
-    }
-    setDragStart(null);
-    setDragRect(null);
+    onAddShape({
+      ...shapeFromDrag(drawn, rect.width, rect.height),
+      id: `shape-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+      createdAt: new Date().toISOString(),
+    } as any);
   };
 
   const handlePointerAction = (
@@ -1130,11 +1151,12 @@ function PDFPageItemInner({
             {...common}
           />
         );
-      case 'line':
-        return (
-          <line key={shape.id} x1={px} y1={py} x2={px + pw} y2={py + ph} {...common} />
-        );
+      case 'line': {
+        const [from, to] = shapeEnds(shape, svgW, svgH);
+        return <line key={shape.id} x1={from.x} y1={from.y} x2={to.x} y2={to.y} {...common} />;
+      }
       case 'arrow': {
+        const [from, to] = shapeEnds(shape, svgW, svgH);
         const markerId = `arrow-${shape.id}`;
         return (
           <g key={shape.id}>
@@ -1144,10 +1166,10 @@ function PDFPageItemInner({
               </marker>
             </defs>
             <line
-              x1={px}
-              y1={py + ph / 2}
-              x2={px + pw}
-              y2={py + ph / 2}
+              x1={from.x}
+              y1={from.y}
+              x2={to.x}
+              y2={to.y}
               stroke={strokeColor}
               strokeWidth={strokeW}
               markerEnd={`url(#${markerId})`}
@@ -1184,22 +1206,8 @@ function PDFPageItemInner({
   };
 
   const previewShape = () => {
-    if (!isDrawing || !dragRect || !pageSize.w || toolMode !== 'shape') return null;
-    const svgW = pageSize.w;
-    const svgH = pageSize.h;
-    const preview: ShapeAnnotation = {
-      id: '__preview__',
-      page: pageNum,
-      kind: activeShape,
-      x: (dragRect.x / svgW) * 100,
-      y: (dragRect.y / svgH) * 100,
-      width: (dragRect.w / svgW) * 100,
-      height: (dragRect.h / svgH) * 100,
-      color: annotColor,
-      strokeWidth: 2,
-      createdAt: '',
-    };
-    return renderSvgShape(preview, svgW, svgH, false);
+    if (!drag || !pageSize.w || toolMode !== 'shape') return null;
+    return renderSvgShape(shapeFromDrag(drag, pageSize.w, pageSize.h), pageSize.w, pageSize.h, false);
   };
 
   const selectedShape = selectedShapeId
@@ -1481,8 +1489,8 @@ function PDFPageItemInner({
             <div
               className="absolute z-50 flex items-center gap-1.5 pointer-events-auto"
               style={{
-                left: `${selectedShape.x}%`,
-                top: `calc(${selectedShape.y}% - 28px)`,
+                left: `${Math.min(selectedShape.x, selectedShape.x + selectedShape.width)}%`,
+                top: `calc(${Math.min(selectedShape.y, selectedShape.y + selectedShape.height)}% - 28px)`,
               }}
               onClick={(e) => e.stopPropagation()}
             >

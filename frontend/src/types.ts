@@ -79,8 +79,11 @@ export interface ShapeAnnotation {
   kind: ShapeKind;
   x: number;      // percentage
   y: number;      // percentage
-  width: number;  // percentage
-  height: number; // percentage
+  /** Percentage. A line or arrow runs from (x, y) by (width, height), so both can be negative */
+  width: number;
+  height: number;
+  /** Arrows only. Missing on older ones, which are always drawn level, pointing right */
+  directed?: boolean;
   color: string;
   strokeWidth: number;
   createdAt: string;

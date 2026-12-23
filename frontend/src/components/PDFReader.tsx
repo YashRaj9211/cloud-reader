@@ -30,6 +30,7 @@ import {
   ChevronUp,
   MoreHorizontal,
   Check,
+  Lock,
 } from 'lucide-react';
 import {
   PdfSource,
@@ -220,6 +221,8 @@ export default function PDFReader({
     }
   };
   const [zoom, setZoom] = useState<number>(1.0);
+  // Locked: the zoom and the sideways position stay as they are, the page only scrolls up and down
+  const [viewLocked, setViewLocked] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   // Closed by default: the page gets the whole width; "More" opens it
   const [thumbnailOpen, setThumbnailOpen] = useState<boolean>(false);
@@ -391,6 +394,8 @@ export default function PDFReader({
   zoomRef.current = zoom;
   const toolModeRef = useRef(toolMode);
   toolModeRef.current = toolMode;
+  const viewLockedRef = useRef(viewLocked);
+  viewLockedRef.current = viewLocked;
   const isContinuousRef = useRef(isContinuous);
   isContinuousRef.current = isContinuous;
   const turnPageRef = useRef((step: number) => {});
@@ -432,6 +437,7 @@ export default function PDFReader({
 
   /** Zooms at most once per frame, and scrolls so that `focus` stays where it is on screen */
   const zoomTo = useCallback((next: number, focus: ZoomFocus | null) => {
+    if (viewLockedRef.current) return;
     const isScheduled = zoomJob.current !== null;
     zoomJob.current = { zoom: Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, next)), focus };
     if (isScheduled) return;
@@ -520,6 +526,12 @@ export default function PDFReader({
       if (!pinch || e.touches.length !== 2) return;
       if (e.cancelable) e.preventDefault();
       const now = measure(e.touches);
+      if (viewLockedRef.current) {
+        // No zoom, but two fingers still scroll
+        container.scrollTop += pinch.y - now.y;
+        pinch.y = now.y;
+        return;
+      }
       // The page follows the fingers: it grows between them and moves along with them
       const focus = pinch.focus && {
         ...pinch.focus,
@@ -936,6 +948,33 @@ export default function PDFReader({
 
   const activeHit = activeHitIndex >= 0 ? searchHits[activeHitIndex] ?? null : null;
 
+  // ─── View lock: hold the sideways position ────────────────────────────────
+  // `overflow-x: hidden` stops fingers, wheel and arrow keys. The browser still scrolls a
+  // hidden axis by itself, e.g. when a text selection is dragged to the edge: undo that.
+  const lockedLeft = useRef(0);
+  const lockedWidth = useRef(containerWidth);
+  // A search match may be out of sight at the sides: show it, and go back once the search closes
+  const holdsLeft = viewLocked && !activeHit;
+  const toggleViewLock = () => {
+    lockedLeft.current = containerRef.current?.scrollLeft ?? 0;
+    lockedWidth.current = containerWidth;
+    setViewLocked((locked) => !locked);
+  };
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container || !holdsLeft) return;
+    // Pages are fitted to the width, so after turning the phone the same spot is further along
+    lockedLeft.current *= containerWidth / lockedWidth.current;
+    lockedWidth.current = containerWidth;
+    const hold = () => {
+      if (Math.abs(container.scrollLeft - lockedLeft.current) > 1) container.scrollLeft = lockedLeft.current;
+    };
+    hold();
+    container.addEventListener('scroll', hold, { passive: true });
+    return () => container.removeEventListener('scroll', hold);
+    // A narrower page or a reload moves the view to the left: hold again after each of them
+  }, [holdsLeft, containerWidth, currentPage, isContinuous, pdf, loading]);
+
   // Bring the page of the active match into view; the page then scrolls to the match
   const activeHitPage = activeHit?.page ?? 0;
   useEffect(() => {
@@ -1254,12 +1293,17 @@ export default function PDFReader({
               setShapesDropdownOpen(false);
               setPaletteOpen(false);
             }}
-            title="More"
-            aria-label="More reading options"
+            title={viewLocked ? 'More (zoom is locked)' : 'More'}
+            aria-label={viewLocked ? 'More reading options, zoom is locked' : 'More reading options'}
             aria-expanded={moreOpen}
-            className={`${pillIcon} ${moreOpen ? pillActive : ''}`}
+            className={`${pillIcon} relative ${moreOpen ? pillActive : ''}`}
           >
             <MoreHorizontal size={18} strokeWidth={1.75} />
+            {viewLocked && (
+              <span className="absolute top-0 right-0 w-3.5 h-3.5 rounded-full grid place-items-center bg-[var(--text)] text-[var(--app-bg)] ring-2 ring-[var(--surface)]">
+                <Lock size={8} strokeWidth={3} />
+              </span>
+            )}
           </button>
         </div>
         {pet !== 'off' && pdf && !loading && (
@@ -1384,27 +1428,48 @@ export default function PDFReader({
                 <div className="flex items-center gap-0.5">
                   <button
                     onClick={() => zoomTo(+(latestZoom() - 0.1).toFixed(2), focusAt())}
-                    className="w-8 h-8 rounded-full grid place-items-center text-[var(--text-muted)] hover:bg-black/[.05] dark:hover:bg-white/10"
+                    disabled={viewLocked}
+                    className="w-8 h-8 rounded-full grid place-items-center text-[var(--text-muted)] hover:bg-black/[.05] dark:hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
                     aria-label="Zoom out"
                   >
                     <ZoomOut size={16} />
                   </button>
                   <button
                     onClick={() => zoomTo(1, focusAt())}
+                    disabled={viewLocked}
                     title="Fit width"
-                    className="min-w-12 h-8 rounded-full text-[13px] tabular-nums text-[var(--text)] hover:bg-black/[.05] dark:hover:bg-white/10"
+                    className="min-w-12 h-8 rounded-full text-[13px] tabular-nums text-[var(--text)] hover:bg-black/[.05] dark:hover:bg-white/10 disabled:pointer-events-none"
                   >
                     {Math.round(zoom * 100)}%
                   </button>
                   <button
                     onClick={() => zoomTo(+(latestZoom() + 0.1).toFixed(2), focusAt())}
-                    className="w-8 h-8 rounded-full grid place-items-center text-[var(--text-muted)] hover:bg-black/[.05] dark:hover:bg-white/10"
+                    disabled={viewLocked}
+                    className="w-8 h-8 rounded-full grid place-items-center text-[var(--text-muted)] hover:bg-black/[.05] dark:hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
                     aria-label="Zoom in"
                   >
                     <ZoomIn size={16} />
                   </button>
                 </div>
               </div>
+              <button
+                id="reader-lock-btn"
+                role="switch"
+                aria-checked={viewLocked}
+                disabled={!pdf || loading}
+                onClick={() => {
+                  setMoreOpen(false);
+                  toggleViewLock();
+                }}
+                className={`${menuRow} text-left ${viewLocked ? menuRowActive : ''}`}
+              >
+                <Lock size={16} />
+                <span className="flex-1">
+                  Lock zoom
+                  <span className="block text-[12px] text-[var(--text-muted)]">No sideways sliding</span>
+                </span>
+                {viewLocked && <Check size={15} />}
+              </button>
               <div className="h-px bg-[var(--line)] my-1" />
               <button
                 disabled={!pdf || loading}
@@ -1582,7 +1647,7 @@ export default function PDFReader({
           data-pdf-scroll
           // isolate: the pages' own layers (drawing surface z-30, popups z-50) stay inside
           // this box, so in a drawing tool they can never cover the tool pill above it
-          className="flex-1 overflow-auto p-3 sm:p-8 pb-[calc(6rem+var(--safe-bottom))] sm:pb-28 relative isolate bg-[var(--app-bg)] selection:text-transparent"
+          className={`flex-1 overflow-y-auto ${viewLocked ? 'overflow-x-hidden' : 'overflow-x-auto'} p-3 sm:p-8 pb-[calc(6rem+var(--safe-bottom))] sm:pb-28 relative isolate bg-[var(--app-bg)] selection:text-transparent`}
         >
           {loading && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-stone-100/80 dark:bg-stone-900/80 backdrop-blur-sm z-50">

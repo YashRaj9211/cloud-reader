@@ -71,8 +71,9 @@ class ShapeAnnotation(BaseModel):
     kind: ShapeKind
     x: float
     y: float
-    width: float
-    height: float
+    width: float  # negative for a line or arrow drawn to the left
+    height: float  # negative for a line or arrow drawn upwards
+    directed: Optional[bool] = None  # missing on older arrows, which are drawn level
     color: str
     strokeWidth: float
     createdAt: str
